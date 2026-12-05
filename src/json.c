@@ -741,10 +741,8 @@ static char* parse_string_raw(ParseContext *ctx, size_t *out_written) {
 
 /* =================================================================
  * [JSON-4 + JSON-6] parse_number 통합본
- *   기준: 이돌이 V3 (ASCII 숫자 비교, 비정규수 허용)
- *   보강: 클순 감사 4건 — 오류 위치(ctx->ptr) 4곳, 중복 조건 정리,
+ *   보강: 위치(ctx->ptr) 4곳, 중복 조건 정리,
  *         end != q 전용 오류 문구
- * 정책(의장님 결정 대기): 언더플로는 0 또는 비정규수로 수용한다.
  * ================================================================= */
 static Object* parse_number(ParseContext *ctx) {
     const char *q = ctx->ptr;
