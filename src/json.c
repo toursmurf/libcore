@@ -146,19 +146,22 @@ static void sb_append(StringBuilder *sb, const char *str) {
     sb->buffer[sb->length] = '\0';
 }
 
-static void sb_append_escaped(StringBuilder *sb, const char *str) {
+/* [JSON-1] 0x00~0x1F 제어 문자 전체 이스케이프 + 임베디드 NUL 길이 보존 */
+static void sb_append_escaped_len(StringBuilder *sb, const char *str, size_t len) {
     if (sb->failed) {
         return;
     }
 
     if (!str) {
+        sb_append(sb, "\"\"");
         return;
     }
 
     sb_append_char(sb, '\"');
 
-    while (*str) {
-        switch (*str) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char uc = (unsigned char)str[i];
+        switch (uc) {
             case '\"':
               sb_append(sb, "\\\"");
               break;
@@ -181,13 +184,22 @@ static void sb_append_escaped(StringBuilder *sb, const char *str) {
               sb_append(sb, "\\t");
               break;
             default:
-              sb_append_char(sb, *str);
+              if (uc < 0x20) {
+                  char esc[16];
+                  snprintf(esc, sizeof(esc), "\\u%04x", (unsigned int)uc);
+                  sb_append(sb, esc);
+              } else {
+                  sb_append_char(sb, (char)uc);
+              }
               break;
         }
-        str++;
     }
 
     sb_append_char(sb, '\"');
+}
+
+static void sb_append_escaped(StringBuilder *sb, const char *str) {
+    sb_append_escaped_len(sb, str, str ? strlen(str) : 0);
 }
 
 static char* sb_finish(StringBuilder *sb) {
@@ -215,16 +227,67 @@ static void JsonValue_Finalize(Object *self) {
     }
 }
 
+/* [JSON-2] LC_NUMERIC locale 소수점(',', 다바이트 등)을 RFC 8259 '.'으로 정규화 */
+static void normalize_json_decimal(char *buf) {
+    char *r = buf;
+    char *w = buf;
+
+    while (*r) {
+        unsigned char c = (unsigned char)*r;
+        if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == 'e' || c == 'E') {
+            *w++ = *r++;
+        } else {
+            *w++ = '.';
+            while (*r) {
+                unsigned char next = (unsigned char)*r;
+                if ((next >= '0' && next <= '9') || next == '-' || next == '+' || next == 'e' || next == 'E') {
+                    break;
+                }
+                r++;
+            }
+        }
+    }
+    *w = '\0';
+}
+
 static void JsonValue_ToString(Object *self, char *buf, size_t len) {
     JsonValue *v = (JsonValue*)self;
 
+    if (!buf || len == 0) {
+        return;
+    }
+
     switch(v->type) {
         case J_STRING:
-          snprintf(buf, len, "\"%s\"", v->string);
+          snprintf(buf, len, "\"%s\"", v->string ? v->string : "");
           break;
-        case J_NUMBER:
-          snprintf(buf, len, "%g", v->number);
+        case J_NUMBER: {
+          /* [JSON-2] %g 정밀도 손실 교정, LC_NUMERIC 소수점 정규화,
+           * 정책: RFC 8259에 비유한수 표현이 없으므로 NaN/±Inf는 의도적으로 null로 직렬화 */
+          double d = v->number;
+          if (isnan(d) || isinf(d)) {
+              snprintf(buf, len, "null"); /* 의도적 정책: NaN/±Inf -> null */
+          } else {
+              if (d == 0.0) {
+                  d = 0.0; /* -0.0 정규화 */
+              }
+              if (fabs(d) <= 9007199254740992.0 && trunc(d) == d) {
+                  snprintf(buf, len, "%.0f", d);
+              } else {
+                  snprintf(buf, len, "%.15g", d);
+                  int saved_errno = errno;
+                  errno = 0;
+                  double rt = strtod(buf, NULL);
+                  int rt_err = errno;
+                  errno = saved_errno;
+                  if (rt_err == ERANGE || rt != d) {
+                      snprintf(buf, len, "%.17g", d);
+                  }
+                  normalize_json_decimal(buf);
+              }
+          }
           break;
+        }
         case J_BOOL:
           snprintf(buf, len, "%s", v->boolean ? "true" : "false");
           break;
@@ -552,8 +615,12 @@ static char* parse_string_raw(ParseContext *ctx, size_t *out_written) {
                   *dst++ = '\t';
                   break;
                 default:
-                  *dst++ = *src;
-                  break;
+                  /* [JSON-3] RFC 8259 미정의 이스케이프 시퀀스 즉시 거부 */
+                  ctx->ptr = src;
+                  report_error(ctx, "Invalid escape sequence!");
+                  OPENSSL_cleanse(str, alloc_size);
+                  free(str);
+                  return NULL;
             }
             src++;
         } else {
@@ -672,64 +739,93 @@ static char* parse_string_raw(ParseContext *ctx, size_t *out_written) {
     return str;
 }
 
+/* =================================================================
+ * [JSON-4 + JSON-6] parse_number 통합본
+ *   기준: 이돌이 V3 (ASCII 숫자 비교, 비정규수 허용)
+ *   보강: 클순 감사 4건 — 오류 위치(ctx->ptr) 4곳, 중복 조건 정리,
+ *         end != q 전용 오류 문구
+ * 정책(의장님 결정 대기): 언더플로는 0 또는 비정규수로 수용한다.
+ * ================================================================= */
 static Object* parse_number(ParseContext *ctx) {
-    const char *start = ctx->ptr;
+    const char *q = ctx->ptr;
 
-    if (*start == '-') start++;
-
-    if (*start == '0' && isdigit((unsigned char)*(start + 1))) {
-        report_error(ctx, "Leading zero not allowed in JSON number!");
-        return NULL;
+    /* [JSON-4] RFC 8259 엄격 숫자 문법 사전 스캔 */
+    if (*q == '-') {
+        q++;
     }
 
-    errno = 0;
-    char *end;
-    double d = strtod(ctx->ptr, &end);
-
-    if (end == ctx->ptr) {
+    if (*q == '0') {
+        q++;
+        if (*q >= '0' && *q <= '9') {
+            ctx->ptr = q;
+            report_error(ctx, "Leading zero not allowed in JSON number!");
+            return NULL;
+        }
+    } else if (*q >= '1' && *q <= '9') {
+        q++;
+        while (*q >= '0' && *q <= '9') {
+            q++;
+        }
+    } else {
+        ctx->ptr = q;
         report_error(ctx, "Invalid number!");
         return NULL;
     }
 
-    /*  [치명 결함 교정] strtod가 식별한 숫자 토큰 범위 [ctx->ptr, end) 내에서만 후행 검사 수행 */
-    const char* p = ctx->ptr;
-    while (p < end) {
-        if (*p == '.') {
-            if (p + 1 >= end || !isdigit((unsigned char)*(p + 1))) {
-                report_error(ctx, "Decimal point without digit!");
-                return NULL;
-            }
-            break;
-        }
-        p++;
-    }
-
-    if (errno == ERANGE) {
-        if (d == 0.0) errno = 0;
-        else {
-            report_error(ctx, "Number out of range (Overflow)!");
+    if (*q == '.') {
+        q++;
+        if (!(*q >= '0' && *q <= '9')) {
+            ctx->ptr = q;
+            report_error(ctx, "Decimal point without digit!");
             return NULL;
         }
+        while (*q >= '0' && *q <= '9') {
+            q++;
+        }
     }
 
-    if (isinf(d) || isnan(d)) {
-        report_error(ctx, "Number out of range (Infinity/NaN)!");
-        return NULL;
+    if (*q == 'e' || *q == 'E') {
+        q++;
+        if (*q == '+' || *q == '-') {
+            q++;
+        }
+        if (!(*q >= '0' && *q <= '9')) {
+            ctx->ptr = q;
+            report_error(ctx, "Invalid exponent format!");
+            return NULL;
+        }
+        while (*q >= '0' && *q <= '9') {
+            q++;
+        }
     }
 
-    if ((*(end - 1) == 'e' || *(end - 1) == 'E') ||
-        ( (*(end - 1) == '+' || *(end - 1) == '-') && (*(end - 2) == 'e' || *(end - 2) == 'E') )) {
-        report_error(ctx, "Invalid exponent format!");
-        return NULL;
-    }
-
-    if (!is_valid_boundary(*end)) {
-        ctx->ptr = end;
+    if (!is_valid_boundary(*q)) {
+        ctx->ptr = q;
         report_error(ctx, "Invalid boundary after number!");
         return NULL;
     }
 
-    ctx->ptr = end;
+    errno = 0;
+    char *end = NULL;
+    double d = strtod(ctx->ptr, &end);
+
+    if (end != q) {
+        /* 콤마 소수점 locale 등: "1,25]" 를 1.25 로 오독하는 것을 차단 */
+        ctx->ptr = q;
+        report_error(ctx, "Number token mismatch (non-C LC_NUMERIC?)!");
+        return NULL;
+    }
+
+    if (isinf(d) || isnan(d)) {
+        report_error(ctx, "Number out of range (Overflow)!");
+        return NULL;
+    }
+
+    if (errno == ERANGE) {
+        errno = 0; /* [JSON-6] 비정규수·언더플로 허용 */
+    }
+
+    ctx->ptr = q;
     Object *obj = (Object*)new_json_number(d);
 
     if (!obj) {
@@ -952,7 +1048,7 @@ static void stringify_recursive(Object *obj, StringBuilder *sb, int depth) {
     if (is_json_value(obj)) {
         JsonValue *jv = (JsonValue*)obj;
 
-        if (jv->type == J_STRING) sb_append_escaped(sb, jv->string);
+        if (jv->type == J_STRING) sb_append_escaped_len(sb, jv->string, jv->string_exact_size);
         else {
             char buf[64];
             GET_CLASS(obj)->toString(obj, buf, sizeof(buf));
