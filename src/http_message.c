@@ -11,28 +11,112 @@
 
 const char* Http_statusMessage(int code) {
     switch (code) {
+        case 100:
+            return "Continue";
         case 101:
             return "Switching Protocols";
         case 200:
             return "OK";
         case 201:
             return "Created";
+        case 202:
+            return "Accepted";
+        case 203:
+            return "Non-Authoritative Information";
         case 204:
             return "No Content";
+        case 205:
+            return "Reset Content";
+        case 206:
+            return "Partial Content";
+        case 207:
+            return "Multi-Status";
+        case 208:
+            return "Already Reported";
         case 301:
             return "Moved Permanently";
         case 302:
             return "Found";
+        case 303:
+            return "See Other";
+        case 304:
+            return "Not Modified";
+        case 305:
+            return "Use Proxy";
+        case 307:
+            return "Temporary Redirect";
+        case 308:
+            return "Permanent Redirect";
         case 400:
             return "Bad Request";
         case 401:
             return "Unauthorized";
+        case 402:
+            return "Payment Required";
         case 403:
             return "Forbidden";
         case 404:
             return "Not Found";
+        case 405:
+            return "Method Not Allowed";
+        case 406:
+            return "Not Acceptable";
+        case 407:
+            return "Proxy Authentication Required";
+        case 408:
+            return "Request Timeout";
+        case 409:
+            return "Conflict";
+        case 410:
+            return "Gone";
+        case 411:
+            return "Length Required";
+        case 412:
+            return "Precondition Failed";
+        case 413:
+            return "Payload Too Large";
+        case 414:
+            return "URI Too Long";
+        case 415:
+            return "Unsupported Media Type";
+        case 416:
+            return "Range Not Satisfiable";
+        case 417:
+            return "Expectation Failed";
+        case 418:
+            return "I'm a teapot";
+        case 421:
+            return "Misdirected Request";
+        case 422:
+            return "Unprocessable Entity";
+        case 426:
+            return "Upgrade Required";
+        case 428:
+            return "Precondition Required";
+        case 429:
+            return "Too Many Requests";
+        case 431:
+            return "Request Header Fields Too Large";
+        case 444:
+            return "Connection Closed Without Response";
+        case 451:
+            return "Unavailable For Legal Reasons";
         case 500:
             return "Internal Server Error";
+        case 501:
+            return "Not Implemented";
+        case 502:
+            return "Bad Gateway";
+        case 503:
+            return "Service Unavailable";
+        case 504:
+            return "Gateway Timeout";
+        case 505:
+            return "HTTP Version Not Supported";
+        case 506:
+            return "Variant Also Negotiates";
+        case 507:
+            return "Insufficient Storage";
         default:
             return "Unknown";
     }
@@ -110,9 +194,38 @@ static void impl_setStatus(HttpResponse* self, int code) {
     }
 }
 
+static int ascii_ieq(const char* a, const char* b) {
+    if (!a || !b) {
+        return 0;
+    }
+
+    for (; *a && *b; a++, b++) {
+        unsigned char x = (unsigned char)*a;
+        unsigned char y = (unsigned char)*b;
+
+        if (x >= 'A' && x <= 'Z') {
+            x = (unsigned char)(x + 32);
+        }
+
+        if (y >= 'A' && y <= 'Z') {
+            y = (unsigned char)(y + 32);
+        }
+
+        if (x != y) {
+            return 0;
+        }
+    }
+
+    return (*a == '\0' && *b == '\0');
+}
+
 static void impl_setHeader(HttpResponse* self, const char* key, const char* value) {
     if (!self || !self->headers || !key || !value) {
         return;
+    }
+
+    if (ascii_ieq(key, "Content-Type")) {
+        key = "Content-Type";
     }
 
     String* v = new_String(value);
@@ -126,10 +239,46 @@ static void impl_setHeader(HttpResponse* self, const char* key, const char* valu
 }
 
 typedef struct {
+    const char* target;
+    bool found;
+} HdrFindCtx;
+
+static bool find_hdr_ci_cb(const char* k, Object* v, void* ctx_ptr) {
+    (void)v;
+    HdrFindCtx* ctx = (HdrFindCtx*)ctx_ptr;
+
+    if (ctx->found) {
+        return false;
+    }
+
+    if (k && ascii_ieq(k, ctx->target)) {
+        ctx->found = true;
+        return false;
+    }
+
+    return true;
+}
+
+static bool response_has_header_ci(HttpResponse* self, const char* name) {
+    if (!self || !self->headers || !name) {
+        return false;
+    }
+
+    HdrFindCtx ctx = {
+        .target = name,
+        .found = false
+    };
+
+    self->headers->iterate(self->headers, find_hdr_ci_cb, &ctx);
+    return ctx.found;
+}
+
+typedef struct {
     char* buf;
     size_t cap;
     int len;
     bool overflow;
+    bool strip_framing_hdrs;
 } HdrCtx;
 
 static bool write_hdr_cb(const char* k, Object* v, void* ctx_ptr) {
@@ -137,6 +286,11 @@ static bool write_hdr_cb(const char* k, Object* v, void* ctx_ptr) {
 
     if (ctx->overflow) {
         return false;
+    }
+
+    if (ctx->strip_framing_hdrs && k &&
+        (ascii_ieq(k, "Content-Length") || ascii_ieq(k, "Transfer-Encoding"))) {
+        return true;
     }
 
     String* val_str = (String*)v;
@@ -160,24 +314,21 @@ static void send_internal(HttpResponse* self, const char* ctype, const char* bod
         return;
     }
 
+    int status = self->status_code;
+    bool is_1xx = (status >= 100 && status <= 199);
+    bool is_204 = (status == 204);
+    bool is_205 = (status == 205);
+    bool is_304 = (status == 304);
+    bool no_body_status = (is_1xx || is_204 || is_205 || is_304);
+
     char head_buf[4096];
-    int len = snprintf(head_buf, sizeof(head_buf), "HTTP/1.1 %d %s\r\n", self->status_code, Http_statusMessage(self->status_code));
+    int len = snprintf(head_buf, sizeof(head_buf), "HTTP/1.1 %d %s\r\n", status, Http_statusMessage(status));
 
     if (len < 0 || (size_t)len >= sizeof(head_buf)) {
         return;
     }
 
-    const char* custom_ctype = NULL;
-
-    if (self->headers) {
-        custom_ctype = hashmap_get_str(self->headers, "Content-Type");
-
-        if (!custom_ctype) {
-            custom_ctype = hashmap_get_str(self->headers, "content-type");
-        }
-    }
-
-    if (ctype && !custom_ctype) {
+    if (ctype && !no_body_status && !response_has_header_ci(self, "Content-Type")) {
         int n = snprintf(head_buf + len, sizeof(head_buf) - len, "Content-Type: %s\r\n", ctype);
 
         if (n < 0 || (size_t)n >= sizeof(head_buf) - len) {
@@ -187,9 +338,22 @@ static void send_internal(HttpResponse* self, const char* ctype, const char* bod
         len += n;
     }
 
-    int n_len = snprintf(head_buf + len, sizeof(head_buf) - len, "Content-Length: %zu\r\n", body_len);
+    /* Content-Length — 1xx/204/304 생략, 205는 0 고정, 그 외 실제 body_len 고정 */
+    if (is_205) {
+        int n_len = snprintf(head_buf + len, sizeof(head_buf) - len, "Content-Length: 0\r\n");
 
-    if (n_len > 0 && (size_t)n_len < sizeof(head_buf) - len) {
+        if (n_len < 0 || (size_t)n_len >= sizeof(head_buf) - len) {
+            return;
+        }
+
+        len += n_len;
+    } else if (!no_body_status) {
+        int n_len = snprintf(head_buf + len, sizeof(head_buf) - len, "Content-Length: %zu\r\n", body_len);
+
+        if (n_len < 0 || (size_t)n_len >= sizeof(head_buf) - len) {
+            return;
+        }
+
         len += n_len;
     }
 
@@ -197,7 +361,8 @@ static void send_internal(HttpResponse* self, const char* ctype, const char* bod
         .buf = head_buf,
         .cap = sizeof(head_buf),
         .len = len,
-        .overflow = false
+        .overflow = false,
+        .strip_framing_hdrs = true
     };
 
     if (self->headers) {
@@ -222,18 +387,21 @@ static void send_internal(HttpResponse* self, const char* ctype, const char* bod
 
     int n_end = snprintf(head_buf + ctx.len, sizeof(head_buf) - ctx.len, "\r\n");
 
-    if (n_end > 0 && (size_t)n_end < sizeof(head_buf) - ctx.len) {
-        ctx.len += n_end;
+    if (n_end < 0 || (size_t)n_end >= sizeof(head_buf) - ctx.len) {
+        return;
     }
+
+    ctx.len += n_end;
 
     /* 🚨 [NEW] HttpServer에 묶인 정상적인 Connection이며, 요청이 HEAD인지 구조체 역추적으로 확인 */
     bool is_head = (self->conn && self->conn->req && self->conn->req->method == HTTP_HEAD);
+    bool suppress_body = (is_head || no_body_status);
 
     if (self->conn) {
         HttpConnection_append_send(self->conn, (const uint8_t*)head_buf, ctx.len);
 
-        /* 🚨 [MODIFIED] HEAD가 아닐 때만 실제 Body를 버퍼에 쓴다! (Body Suppression) */
-        if (!is_head && body && body_len > 0) {
+        /* 🚨 [MODIFIED] HEAD 및 본문 금지 상태 코드(1xx/204/205/304)가 아닐 때만 실제 Body를 버퍼에 쓴다! (Body Suppression) */
+        if (!suppress_body && body && body_len > 0) {
             HttpConnection_append_send(self->conn, (const uint8_t*)body, body_len);
         }
 
@@ -243,7 +411,7 @@ static void send_internal(HttpResponse* self, const char* ctype, const char* bod
 
         /* 🚨 [CONTRACT] Standalone/raw socket response has no HttpRequest method context.
          * HEAD body suppression is guaranteed ONLY for HttpServer-bound responses. */
-        if (body && body_len > 0) {
+        if (!no_body_status && body && body_len > 0) {
             self->socket->send(self->socket, body, body_len, NULL, 0);
         }
     }
@@ -300,6 +468,48 @@ static void impl_redirect(HttpResponse* self, const char* url) {
     send_internal(self, NULL, "", 0);
 }
 
+static const char* mime_from_path(const char* path) {
+    static const struct {
+        const char* ext;
+        const char* type;
+    } table[] = {
+        { "html", "text/html; charset=utf-8" },
+        { "htm",  "text/html; charset=utf-8" },
+        { "css",  "text/css; charset=utf-8" },
+        { "csv",  "text/csv; charset=utf-8" },
+        { "js",   "text/javascript; charset=utf-8" },
+        { "json", "application/json" },
+        { "xml",  "application/xml; charset=utf-8" },
+        { "txt",  "text/plain; charset=utf-8" },
+        { "png",  "image/png" },
+        { "jpg",  "image/jpeg" },
+        { "jpeg", "image/jpeg" },
+        { "gif",  "image/gif" },
+        { "svg",  "image/svg+xml" },
+        { "ico",  "image/x-icon" }
+    };
+
+    if (!path) {
+        return "application/octet-stream";
+    }
+
+    const char* slash = strrchr(path, '/');
+    const char* base = slash ? slash + 1 : path;
+    const char* dot = strrchr(base, '.');
+
+    if (!dot || dot == base || dot[1] == '\0') {
+        return "application/octet-stream";
+    }
+
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        if (ascii_ieq(dot + 1, table[i].ext)) {
+            return table[i].type;
+        }
+    }
+
+    return "application/octet-stream";
+}
+
 static void impl_sendFile(HttpResponse* self, const char* path) {
     if (!self || !path) {
         return;
@@ -329,71 +539,71 @@ static void impl_sendFile(HttpResponse* self, const char* path) {
         return;
     }
 
+    int status = self->status_code;
+    bool is_1xx = (status >= 100 && status <= 199);
+    bool is_204 = (status == 204);
+    bool is_205 = (status == 205);
+    bool is_304 = (status == 304);
+    bool no_body_status = (is_1xx || is_204 || is_205 || is_304);
+
     char head_buf[4096];
     int len = snprintf(head_buf, sizeof(head_buf),
-        "HTTP/1.1 200 OK\r\n");
+        "HTTP/1.1 %d %s\r\n",
+        status, Http_statusMessage(status));
 
     if (len < 0 || (size_t)len >= sizeof(head_buf)) {
         fclose(fp);
         return;
     }
 
-    /* Content-Type — explicit 없으면 path 기반 기본값 */
-    const char* custom_ctype = NULL;
-
-    if (self->headers) {
-        custom_ctype = hashmap_get_str(self->headers, "Content-Type");
-
-        if (!custom_ctype) {
-            custom_ctype = hashmap_get_str(self->headers, "content-type");
-        }
-    }
-
-    if (!custom_ctype) {
-        const char* ctype = "application/octet-stream";
-
-        if (strstr(path, ".html")) {
-            ctype = "text/html; charset=utf-8";
-        } else if (strstr(path, ".json")) {
-            ctype = "application/json";
-        } else if (strstr(path, ".png")) {
-            ctype = "image/png";
-        } else if (strstr(path, ".jpg")) {
-            ctype = "image/jpeg";
-        }
+    /* Content-Type — 본문 금지 상태 코드(1xx/204/205/304)는 자동 추가 생략, 그 외 explicit 없으면 path 기반 기본값 */
+    if (!no_body_status && !response_has_header_ci(self, "Content-Type")) {
+        const char* ctype = mime_from_path(path);
 
         int n = snprintf(head_buf + len,
             sizeof(head_buf) - len,
             "Content-Type: %s\r\n", ctype);
 
-        if (n > 0 && (size_t)n < sizeof(head_buf) - len) {
-            len += n;
+        if (n < 0 || (size_t)n >= sizeof(head_buf) - len) {
+            fclose(fp);
+            return;
         }
+
+        len += n;
     }
 
-    /* Content-Length — explicit 없으면 파일 사이즈 */
-    const char* custom_clen = NULL;
+    /* Content-Length — 1xx/204/304 생략, 205는 0 고정, 그 외 실제 파일 사이즈 고정 */
+    if (is_205) {
+        int n = snprintf(head_buf + len,
+            sizeof(head_buf) - len,
+            "Content-Length: 0\r\n");
 
-    if (self->headers) {
-        custom_clen = hashmap_get_str(self->headers, "Content-Length");
-    }
+        if (n < 0 || (size_t)n >= sizeof(head_buf) - len) {
+            fclose(fp);
+            return;
+        }
 
-    if (!custom_clen) {
+        len += n;
+    } else if (!no_body_status) {
         int n = snprintf(head_buf + len,
             sizeof(head_buf) - len,
             "Content-Length: %ld\r\n", size);
 
-        if (n > 0 && (size_t)n < sizeof(head_buf) - len) {
-            len += n;
+        if (n < 0 || (size_t)n >= sizeof(head_buf) - len) {
+            fclose(fp);
+            return;
         }
+
+        len += n;
     }
 
-    /* self->headers 순회 — Content-Disposition 등!! */
+    /* self->headers 순회 — Content-Disposition 등!! (CL/TE는 대소문자 무관 상시 차단) */
     HdrCtx ctx = {
-        .buf      = head_buf,
-        .cap      = sizeof(head_buf),
-        .len      = len,
-        .overflow = false
+        .buf                = head_buf,
+        .cap                = sizeof(head_buf),
+        .len                = len,
+        .overflow           = false,
+        .strip_framing_hdrs = true
     };
 
     if (self->headers) {
@@ -431,6 +641,7 @@ static void impl_sendFile(HttpResponse* self, const char* path) {
 
     /* 🚨 [NEW] HttpServer에 묶인 정상적인 Connection이며, 요청이 HEAD인지 확인 */
     bool is_head = (self->conn && self->conn->req && self->conn->req->method == HTTP_HEAD);
+    bool suppress_body = (is_head || no_body_status);
 
     if (self->conn) {
         HttpConnection_append_send(self->conn,
@@ -440,8 +651,8 @@ static void impl_sendFile(HttpResponse* self, const char* path) {
             head_buf, ctx.len, NULL, 0);
     }
 
-    /* 🚨 [NEW] HEAD면 파일 덩어리(Chunk) 읽기도 전에 즉각 종료! 불필요한 File I/O 원천 차단! */
-    if (is_head) {
+    /* 🚨 [NEW] HEAD 또는 본문 금지 상태 코드(1xx/204/205/304)면 파일 읽기도 전에 즉각 종료! 불필요한 File I/O 원천 차단! */
+    if (suppress_body) {
         fclose(fp);
         if (self->conn) {
             HttpConnection_flush(self->conn);
