@@ -2,9 +2,20 @@
 #include "crypto.h"
 #include <openssl/evp.h>
 #include <openssl/err.h>
+#include <openssl/crypto.h>
+
+/* [CRYPTO-1] OpenSSL 3.0 미만 호환: get_* 이름은 3.0에서 도입됨 */
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+#define EVP_CIPHER_get_key_length EVP_CIPHER_key_length
+#define EVP_CIPHER_get_iv_length  EVP_CIPHER_iv_length
+#define EVP_CIPHER_get_flags      EVP_CIPHER_flags
+#define EVP_CIPHER_get_block_size EVP_CIPHER_block_size
+#define EVP_CIPHER_get_mode       EVP_CIPHER_mode
+#endif
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <limits.h>
 
 #define SHA1_ROL(val, bits) (((val) << (bits)) | ((val) >> (32 - (bits))))
 
@@ -245,12 +256,85 @@ Hasher* new_Hasher(const char* algo) {
 // ==========================================
 // 2. Cipher 구현체 (양방향 암복호화)
 // ==========================================
+/* [CRYPTO-1] 저장된 Key/IV를 지우고 길이를 0으로 → 이후 encrypt/decrypt는 fail-closed */
+static void Cipher_wipe(Cipher* self) {
+    OPENSSL_cleanse(self->key, sizeof(self->key));
+    OPENSSL_cleanse(self->iv, sizeof(self->iv));
+    self->key_len = 0;
+    self->iv_len = 0;
+}
+
+/* [CRYPTO-1] 저장된 길이가 cipher가 요구하는 고정 Key/IV 길이와 정확히 같은지 확인
+ * - init 미호출(key_len == 0)이면 길이 불일치로 자동 거부
+ * - 1.8.x 계약: 고정 길이 비-AEAD 대칭 cipher 한정 */
+static bool Cipher_lengths_ok(const Cipher* self, const EVP_CIPHER* cipher) {
+    int need_key = EVP_CIPHER_get_key_length(cipher);
+    int need_iv = EVP_CIPHER_get_iv_length(cipher);
+
+    if (need_key <= 0 || need_iv < 0) {
+        return false;
+    }
+
+    return self->key_len == (size_t)need_key && self->iv_len == (size_t)need_iv;
+}
+
+/* [CRYPTO-1-A] EVP_*Update()는 길이를 int로 받음
+ * → len + block_size가 INT_MAX를 넘지 않을 때만 허용 (할당·데이터 접근 전 검사) */
+static bool Cipher_data_len_ok(size_t len, const EVP_CIPHER* cipher) {
+    int block_size = EVP_CIPHER_get_block_size(cipher);
+
+    if (block_size <= 0) {
+        return false;
+    }
+
+    return len <= (size_t)(INT_MAX - block_size);
+}
+
+/* [CRYPTO-1-B] 1.8.x Cipher 계약을 코드로 강제 (생성 시점 fail-fast)
+ * - AEAD(GCM/CCM/OCB/ChaCha20-Poly1305 등): 태그 처리 없음 → 거부
+ * - 가변 Key 길이 cipher(BF, RC4 등): 고정 길이 계약 밖 → 거부
+ * - IV 없는 모드(ECB 등): 같은 평문 → 같은 암호문 → 거부
+ * - [CRYPTO-1-C] Key Wrap 모드(AES-WRAP / WRAP-PAD): 출력이 len + block_size를
+ *   넘을 수 있음 (WRAP-PAD 17바이트 → 32바이트) → 출력 버퍼 계약 밖 → 거부
+ * - 요구 Key/IV 길이가 내부 버퍼(key[64], iv[64])를 넘으면 거부 */
+static bool Cipher_supported(const EVP_CIPHER* cipher) {
+    unsigned long flags = EVP_CIPHER_get_flags(cipher);
+
+    if (flags & (EVP_CIPH_FLAG_AEAD_CIPHER | EVP_CIPH_VARIABLE_LENGTH)) {
+        return false;
+    }
+
+    if (EVP_CIPHER_get_mode(cipher) == EVP_CIPH_WRAP_MODE) {
+        return false;
+    }
+
+    int need_key = EVP_CIPHER_get_key_length(cipher);
+    int need_iv = EVP_CIPHER_get_iv_length(cipher);
+
+    if (need_key <= 0 || (size_t)need_key > sizeof(((Cipher*)0)->key)) {
+        return false;
+    }
+
+    if (need_iv <= 0 || (size_t)need_iv > sizeof(((Cipher*)0)->iv)) {
+        return false;
+    }
+
+    return true;
+}
+
 static void Cipher_finalize(Object* obj) {
     Cipher* self = (Cipher*)obj;
 
-    if (self && self->ctx) {
-        EVP_CIPHER_CTX_free((EVP_CIPHER_CTX*)self->ctx);
+    if (!self) {
+        return;
     }
+
+    if (self->ctx) {
+        EVP_CIPHER_CTX_free((EVP_CIPHER_CTX*)self->ctx);
+        self->ctx = NULL;
+    }
+
+    Cipher_wipe(self);
 }
 
 static Class Cipher_Class = {
@@ -259,10 +343,35 @@ static Class Cipher_Class = {
     .finalize = Cipher_finalize
 };
 
-//  동적 Key/IV 세팅 로직 완비!!
+//  동적 Key/IV 세팅
+//  [CRYPTO-1] 실패 시 이전 Key/IV를 남기지 않음 (wipe 후 false)
 static bool Cipher_init(Cipher* self, const uint8_t* key, size_t key_len, const uint8_t* iv, size_t iv_len) {
-    if (!self || !key || !iv || key_len > sizeof(self->key) || iv_len > sizeof(self->iv)) {
+    if (!self) {
+        return false;
+    }
+
+    // 새 키를 덮기 전에 기존 Key/IV 제거 (이전 키 잔여 방지)
+    Cipher_wipe(self);
+
+    // [CRYPTO-1] EVP Context에 남은 이전 암복호화 상태(키 스케줄 등) 정리
+    if (!self->ctx || EVP_CIPHER_CTX_reset((EVP_CIPHER_CTX*)self->ctx) != 1) {
+        return false;
+    }
+
+    if (!key || !iv || key_len > sizeof(self->key) || iv_len > sizeof(self->iv)) {
         return false; // 오버플로우 방어!
+    }
+
+    const EVP_CIPHER* cipher = EVP_get_cipherbyname(self->algo);
+
+    if (!cipher) {
+        return false;
+    }
+
+    // cipher가 요구하는 길이와 정확히 일치해야 함
+    if ((int)key_len != EVP_CIPHER_get_key_length(cipher) ||
+        (int)iv_len != EVP_CIPHER_get_iv_length(cipher)) {
+        return false;
     }
 
     memcpy(self->key, key, key_len);
@@ -285,14 +394,24 @@ static ByteBuffer* Cipher_encrypt(Cipher* self, const uint8_t* plain_data, size_
         return NULL;
     }
 
+    // [CRYPTO-1] init 미호출 / 길이 불일치 → fail-closed
+    if (!Cipher_lengths_ok(self, cipher)) {
+        return NULL;
+    }
+
+    // [CRYPTO-1-A] int 변환 범위 초과 입력 → 할당·EVP 호출 전 거부
+    if (!Cipher_data_len_ok(len, cipher)) {
+        return NULL;
+    }
+
     EVP_CIPHER_CTX* ctx = (EVP_CIPHER_CTX*)self->ctx;
 
-    //  저장된 Key/IV 사용!!
+    //  저장된 Key/IV 사용
     if (EVP_EncryptInit_ex(ctx, cipher, NULL, self->key, self->iv) != 1) {
         return NULL;
     }
 
-    int max_len = (int)len + EVP_CIPHER_block_size(cipher);
+    int max_len = (int)len + EVP_CIPHER_get_block_size(cipher);
     ByteBuffer* out_buf = new_ByteBuffer(max_len);
 
     if (!out_buf) {
@@ -328,14 +447,24 @@ static ByteBuffer* Cipher_decrypt(Cipher* self, const uint8_t* encrypted_data, s
         return NULL;
     }
 
+    // [CRYPTO-1] init 미호출 / 길이 불일치 → fail-closed
+    if (!Cipher_lengths_ok(self, cipher)) {
+        return NULL;
+    }
+
+    // [CRYPTO-1-A] int 변환 범위 초과 입력 → 할당·EVP 호출 전 거부
+    if (!Cipher_data_len_ok(len, cipher)) {
+        return NULL;
+    }
+
     EVP_CIPHER_CTX* ctx = (EVP_CIPHER_CTX*)self->ctx;
 
-    //  저장된 Key/IV 사용!!
+    //  저장된 Key/IV 사용
     if (EVP_DecryptInit_ex(ctx, cipher, NULL, self->key, self->iv) != 1) {
         return NULL;
     }
 
-    ByteBuffer* out_buf = new_ByteBuffer(len + EVP_CIPHER_block_size(cipher));
+    ByteBuffer* out_buf = new_ByteBuffer(len + EVP_CIPHER_get_block_size(cipher));
 
     if (!out_buf) {
         return NULL;
@@ -360,10 +489,19 @@ static ByteBuffer* Cipher_decrypt(Cipher* self, const uint8_t* encrypted_data, s
 }
 
 Cipher* new_Cipher(const char* algo) {
+    if (!algo) {
+        return NULL;
+    }
+
     OPENSSL_init_crypto(OPENSSL_INIT_ADD_ALL_CIPHERS | OPENSSL_INIT_LOAD_CONFIG, NULL);
     const EVP_CIPHER* cipher = EVP_get_cipherbyname(algo);
 
     if (!cipher) {
+        return NULL;
+    }
+
+    // [CRYPTO-1-B] AEAD / 가변 Key 길이 cipher는 생성 단계에서 거부
+    if (!Cipher_supported(cipher)) {
         return NULL;
     }
 
@@ -383,11 +521,8 @@ Cipher* new_Cipher(const char* algo) {
         return NULL;
     }
 
-    //  기본 초기화 (보안상 0 초기화)
-    memset(self->key, 0, sizeof(self->key));
-    memset(self->iv, 0, sizeof(self->iv));
-    self->key_len = 0;
-    self->iv_len = 0;
+    //  기본 상태: Key/IV 없음 (key_len == 0) → init() 전 encrypt/decrypt는 NULL
+    Cipher_wipe(self);
 
     self->init = Cipher_init;
     self->encrypt = Cipher_encrypt;
