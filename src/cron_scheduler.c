@@ -322,6 +322,13 @@ static bool CronScheduler_addCron(CronScheduler* self, const char* name, const c
 
     pthread_mutex_lock(&self->lock);
 
+    for (int i = 0; i < self->job_count; i++) {
+        if (strncmp(self->jobs[i].name, temp.name, sizeof(self->jobs[i].name)) == 0) {
+            pthread_mutex_unlock(&self->lock);
+            return false;
+        }
+    }
+
     if (self->job_count >= self->job_capacity) {
         const size_t max_by_size_t = SIZE_MAX / sizeof(CronJob);
         const int max_cap = (max_by_size_t < (size_t)INT_MAX) ? (int)max_by_size_t : INT_MAX;
