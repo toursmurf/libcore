@@ -81,13 +81,13 @@ int main(void) {
     printf("[%s] 라운드마다 job_count==1 및 remove 성공: 불일치 %d\n",
            bad_count == 0 ? "PASS" : "FAIL", bad_count);
 
-    /* 앞 63바이트가 같은 긴 이름 → 두 번째 거부 (F1 HOLD 상태의 저장 기준) */
+    /* 앞 63바이트가 같은 70바이트 긴 이름 → 둘 다 거부 (F1: 64바이트 이상 이름 거부) */
     char n1[80], n2[80];
     for (int i = 0; i < 70; i++) { n1[i] = 'X'; n2[i] = 'X'; }
     n1[70] = '\0'; n2[69] = 'Y'; n2[70] = '\0';
     bool a1 = c->addCron(c, n1, "* * * * * *", noop_cb, NULL);
     bool a2 = c->addCron(c, n2, "* * * * * *", noop_cb, NULL);
-    int long_ok = (a1 && !a2 && c->job_count == 1);
+    int long_ok = (!a1 && !a2 && c->job_count == 0);
     printf("[%s] 앞 63바이트 동일 긴 이름: 1차 %s / 2차 %s\n", long_ok ? "PASS" : "FAIL",
            a1 ? "등록" : "거부", a2 ? "등록" : "거부");
 
