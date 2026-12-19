@@ -557,29 +557,28 @@ static void CronScheduler_start(CronScheduler* self) {
 /*
  * 인스턴스별 비공개 상태(impl->join_state)를 사용하여 워커 종료 요청(running = false)과
  * 종료 확인(pthread_join == 0)을 전역 자원 없이 분리 처리합니다.
- * 첫 pthread_mutex_lock() 실패 시에는 내부 상태를 변경하지 않고 false를 반환합니다.
+ * 일반 입력 오류(NULL·타입 불일치)는 호출부에서 cron_get_impl()로 선행 차단하며,
+ * 이 함수 내부의 종료 확인 실패(첫 잠금 실패, IN_PROGRESS/UNCONFIRMED 감지, 자기 자신 join,
+ * pthread_join() != 0, join 성공 후 재잠금 실패)는 추가 잠금·상태 변경 없이
+ * libcore 자체 진단 출력 없는 abort()로 즉시 중단합니다.
  */
-static bool cron_stop_and_join(CronScheduler* self) {
-    CronSchedulerImpl* impl = cron_get_impl(self);
-    if (!impl) {
-        return false;
-    }
+static void cron_stop_and_join(CronSchedulerImpl* impl) {
+    CronScheduler* self = &impl->pub;
 
     if (pthread_mutex_lock(&self->lock) != 0) {
-        return false;
+        abort();
     }
 
     if (!self->running) {
-        bool confirmed = (impl->join_state == CRON_JOIN_NONE);
+        if (impl->join_state != CRON_JOIN_NONE) {
+            abort();
+        }
         pthread_mutex_unlock(&self->lock);
-        return confirmed;
+        return;
     }
 
     if (pthread_equal(self->cron_worker, pthread_self())) {
-        self->running    = false;
-        impl->join_state = CRON_JOIN_UNCONFIRMED;
-        pthread_mutex_unlock(&self->lock);
-        return false;
+        abort();
     }
 
     self->running    = false;
@@ -587,25 +586,25 @@ static bool cron_stop_and_join(CronScheduler* self) {
     pthread_t worker = self->cron_worker;
     pthread_mutex_unlock(&self->lock);
 
-    int join_rc = pthread_join(worker, NULL);
-
-    if (pthread_mutex_lock(&self->lock) != 0) {
-        return false;
+    if (pthread_join(worker, NULL) != 0) {
+        abort();
     }
 
-    if (join_rc != 0) {
-        impl->join_state = CRON_JOIN_UNCONFIRMED;
-        pthread_mutex_unlock(&self->lock);
-        return false;
+    if (pthread_mutex_lock(&self->lock) != 0) {
+        abort();
     }
 
     impl->join_state = CRON_JOIN_NONE;
     pthread_mutex_unlock(&self->lock);
-    return true;
 }
 
 static void CronScheduler_stop(CronScheduler* self) {
-    (void)cron_stop_and_join(self);
+    CronSchedulerImpl* impl = cron_get_impl(self);
+    if (!impl) {
+        return;
+    }
+
+    cron_stop_and_join(impl);
 }
 
 static void CronScheduler_finalize(Object* obj) {
@@ -613,18 +612,21 @@ static void CronScheduler_finalize(Object* obj) {
         return;
     }
 
-    CronScheduler* self = (CronScheduler*)obj;
-    if (!cron_stop_and_join(self)) {
-        /*
-         * 잠금 실패 또는 워커 종료 미확인 시 부분 격리 정책 (1.8.x ABI 유지):
-         * 활성 워커와의 jobs 버퍼 경쟁 및 사용 중인 뮤텍스 파괴(UB)를 피하기 위해
-         * 내부 jobs 해제와 pthread_mutex_destroy()를 보류합니다.
-         */
+    CronSchedulerImpl* impl = cron_get_impl((CronScheduler*)obj);
+    if (!impl) {
         return;
     }
 
+    cron_stop_and_join(impl);
+
+    CronScheduler* self = &impl->pub;
     if (pthread_mutex_lock(&self->lock) != 0) {
-        return;
+        abort();
+    }
+
+    /* 종료 상태에 대한 추가 방어적 재검증 (외부 직렬화 계약을 대체하지 않음) */
+    if (self->running || impl->join_state != CRON_JOIN_NONE) {
+        abort();
     }
 
     CronJob* jobs      = self->jobs;

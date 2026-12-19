@@ -45,7 +45,7 @@
  *      실행 시간이 다음 매칭 시점(최소 1초)을 넘기면 동일 콜백이 중첩 실행될 수 있습니다.
  *      콜백 함수와 ud의 스레드 안전성 및 재진입 안전성은 호출자가 보장해야 합니다.
  *
- * 3. 인스턴스 수명주기 직렬화 계약 및 종료 예외 시 부분 격리 정책 (ABI 보존):
+ * 3. 인스턴스 수명주기 직렬화 계약 및 종료 확인 실패 시 fail-stop 정책 (ABI 보존):
  *    - 동일 CronScheduler 인스턴스에 대한 start(), stop(), RELEASE(finalize) 호출은
  *      호출자 측에서 외부 직렬화해야 합니다.
  *    - stop()이 완료되기 전에 다른 스레드에서 start(), stop(), RELEASE()를
@@ -53,25 +53,22 @@
  *    - addCron()/removeCron()은 작업 목록 접근에 대해 내부 동기화되지만,
  *      객체의 수명까지 보장하지 않습니다.
  *    - finalize()와 모든 인스턴스 메서드의 동시 호출은 금지합니다.
- *    - 뮤텍스 잠금 실패 및 워커 종료 미확인 시 부분 격리 정책 (1.8.x):
- *      1) 인스턴스는 new_CronScheduler()를 통해서만 생성해야 하며, stop()은 void 반환 ABI를 유지하되
- *         인스턴스별 비공개 내부 상태에서 종료 요청(running = false 전환)과 종료 확인(pthread_join() == 0
- *         완료)을 구분하여 추적합니다.
- *      2) start(), stop(), addCron(), removeCron() 진입 시 첫 pthread_mutex_lock()이 실패하면
- *         동기화가 성립하지 않으므로 내부 상태(running 및 비공개 종료 상태)를 변경하지 않고 즉시
- *         복귀합니다(addCron/removeCron은 false 반환). finalize() 과정(종료 대기 진입 또는 자원 정리
- *         재잠금 단계)에서 pthread_mutex_lock()이 실패한 경우에도 비동기화 상태 수정을 하지 않고
- *         내부 jobs 해제와 pthread_mutex_destroy()를 보류(누수 감수)한 채 복귀합니다.
- *      3) 잠금 획득 후 워커에 종료를 요청(running = false 전환)했으나 자기 스레드 join 시도,
- *         pthread_join() 실패, 또는 pthread_join() 이후 상태 갱신용 재잠금 실패로 종료 확인을 마치지
- *         못한 경우에는 해당 인스턴스의 비공개 상태가 종료 미확인으로 보존됩니다. 종료 미확인 상태에서는
- *         동일 인스턴스에 대한 후속 start() 재기동이 거부되고 후속 stop()/finalize()에서도 미확인
- *         상태가 유지되며, finalize() 진입 시 활성 워커와의 jobs 버퍼 경쟁 및 사용 중인 뮤텍스
- *         파괴(UB)를 피하기 위해 내부 jobs 해제와 pthread_mutex_destroy()를 보류(누수 감수)합니다.
- *      4) 단, 위 보류 조치는 완전한 안전 폐기가 아닌 부분 격리 정책이며, 상위 Object ARC 계층의
- *         RELEASE()(destroy)는 finalize() 반환 후 인스턴스 본체 메모리를 free()하므로 워커가 살아
- *         있거나 동기화가 손상된 상태에서 RELEASE()를 호출하면 인스턴스 본체에 대한 해제 후 접근(UAF)은
- *         방지할 수 없습니다.
+ *    - 종료 확인 실패 시 abort() 정책 (1.8.x 동일 플랫폼 공개 ABI 유지):
+ *      1) 인스턴스는 new_CronScheduler()를 통해서만 생성해야 하며, 동일 플랫폼에서 변경 전후
+ *         공개 CronScheduler ABI와 stop()의 void 반환 계약을 유지한 채 인스턴스별 비공개 내부
+ *         상태에서 종료 요청(running = false)과 종료 확인(pthread_join() == 0 완료)을 구분하여
+ *         추적합니다.
+ *      2) 일반 입력 오류(NULL 및 타입 불일치)와 addCron()/removeCron()/start()의 잠금 실패는
+ *         기존 처리를 유지합니다(무해 복귀 또는 false 반환). 특히 start()는 워커 종료 대기(join)가
+ *         진행 중이거나 종료 미확인 상태임을 감지하면 abort() 없이 재기동을 차단하고 즉시 복귀합니다.
+ *      3) 유효한 인스턴스에 대한 stop()의 첫 잠금 실패, 종료 대기 진행 중(IN_PROGRESS) 등
+ *         비정상 상태 감지, 워커 스레드 자기 자신에 대한 join 시도, pthread_join() != 0,
+ *         join 성공 후 상태 복원용 재잠금 실패, 그리고 finalize()의 종료 확인 실패(정리 단계
+ *         재잠금 실패 및 종료 상태에 대한 추가 방어적 재검증 불일치 포함)가 발생하면 libcore 자체
+ *         진단 출력 없이 abort()로 프로세스를 즉시 중단합니다.
+ *      4) 단, 위 fail-stop 처리와 finalize()의 추가 방어적 재검증은 호출자의 외부 직렬화 계약을
+ *         대체하거나 모든 동시성 결함을 방지하는 수단이 아니므로, 호출자는 수명주기 직렬화 계약을
+ *         반드시 준수해야 합니다.
  */
 
 typedef struct CronJob CronJob;
