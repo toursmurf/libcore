@@ -34,3 +34,11 @@ app.conf
 /.idea/dbnavigator.xml
 /.idea/libcore.iml
 /.idea/modules.xml
+# examples 빌드 산출물
+/examples/arc_*
+!/examples/arc_*.c
+/examples/all_test_v2
+/examples/compare_raw_vs_libcore
+/examples/*.dSYM/
+# CI 타이머
+/.ci_*_timer
