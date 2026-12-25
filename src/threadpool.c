@@ -125,14 +125,24 @@ const Class threadPoolClass = {
  * [Constructor] 생성자
  * ========================================= */
 ThreadPool* new_ThreadPool(int num_threads, int max_resources) {
+    Semaphore* sem = NULL;
+    if (max_resources > 0) {
+        sem = new_Semaphore(max_resources);
+        if (!sem) return NULL;
+    }
+
     ThreadPool* tp = (ThreadPool*)calloc(1, sizeof(ThreadPool));
+    if (!tp) {
+        if (sem) RELEASE((Object*)sem);
+        return NULL;
+    }
     Object_Init((Object*)tp, &threadPoolClass);
 
     tp->num_threads = num_threads;
     tp->taskQueue = new_Queue(1024);
     tp->stop = false;
 
-    tp->resourceSem = (max_resources > 0) ? new_Semaphore(max_resources) : NULL;
+    tp->resourceSem = sem;
 
     pthread_mutex_init(&tp->lock, NULL);
     pthread_cond_init(&tp->cond, NULL);
