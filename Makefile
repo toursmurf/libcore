@@ -7,7 +7,7 @@ KERNEL_INFO	:= $(shell uname -r 2>/dev/null || echo "Unknown")
 HAS_URING	:= $(shell pkg-config --exists liburing 2>/dev/null && echo 1 || echo 0)
 OPENSSL_VER	:= $(shell pkg-config --modversion openssl 2>/dev/null || echo "Unknown")
 
-# 🚨 V1.8.1 M1 Lock-in: io_uring 자동 감지 활성화 (epoll 강제 고정 해제)
+# 🚨 V1.8.2 M1 Lock-in: io_uring 자동 감지 활성화 (epoll 강제 고정 해제)
 # v1.7.2 policy: Linux backend is epoll only
 # HAS_URING	:= 0
 
@@ -163,7 +163,7 @@ endif
 ifeq ($(UNAME_S), Linux)
     TARGET_OS	= Linux
     ifeq ($(HAS_URING),1)
-        # 🚨 V1.8.1 Fix: 소스의 매크로와 완벽 일치하도록 플래그 맵핑 수정
+        # 🚨 V1.8.2 Fix: 소스의 매크로와 완벽 일치하도록 플래그 맵핑 수정
         CFLAGS	+= -DLIBCORE_ENABLE_IOURING
         LIBS	+= -luring
         BACKEND_STR = io_uring
@@ -215,28 +215,44 @@ else
     BACKEND_STR	= Unknown
 endif
 
-DEBUG		?= 0
-USE_ASAN	?= 0
+# ==========================================
+# [5] 빌드 모드 및 Sanitizer 선택
+#     DEBUG=1 USE_ASAN=1 → ASan/UBSan
+#     DEBUG=1 USE_TSAN=1 → TSan
+#     DEBUG=1            → Valgrind용
+#     (ASan과 TSan은 함께 켤 수 없음)
+# ==========================================
+DEBUG    ?= 0
+USE_ASAN ?= 0
+USE_TSAN ?= 0
+
+ifeq ($(USE_ASAN)$(USE_TSAN),11)
+    $(error USE_ASAN=1 and USE_TSAN=1 cannot be used together)
+endif
+
 ifeq ($(DEBUG),1)
-    MODE_STR	= Debug (-O0 -g)
+    MODE_STR = Debug (-O0 -g)
+    CFLAGS  += -O0 -g
     ifeq ($(USE_ASAN),1)
         SANITIZER_STR = ON (ASan, UBSan)
-        CFLAGS	+= -O0 -g -fsanitize=address,undefined
+        CFLAGS  += -fsanitize=address,undefined
+    else ifeq ($(USE_TSAN),1)
+        SANITIZER_STR = ON (TSan)
+        CFLAGS  += -fsanitize=thread
     else
         SANITIZER_STR = OFF (Valgrind Ready)
-        CFLAGS	+= -O0 -g
     endif
 else
-    MODE_STR	= Release (-O2)
+    MODE_STR      = Release (-O2)
     SANITIZER_STR = OFF
-    CFLAGS	+= -O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong
+    CFLAGS       += -O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong
 endif
 
 # ==========================================
 # Banner
 # ==========================================
 $(info =========================================)
-$(info  libcore Build Configuration (v1.8.1))
+$(info  libcore Build Configuration (v1.8.2))
 $(info =========================================)
 $(info  Target OS  : $(TARGET_OS))
 $(info  OS Info    : $(OS_INFO))
@@ -263,7 +279,7 @@ EXAMPLE_SRCS	= $(wildcard $(EXAMPLE_DIR)/*.c)
 EXAMPLE_BINS	= $(EXAMPLE_SRCS:.c=)
 EX_COUNT	= $(words $(EXAMPLE_BINS))
 
-.PHONY: all clean clean_bin clean_soft test examples ci check_asan check_valgrind ci-asan ci-valgrind
+.PHONY: all clean clean_bin clean_soft test examples ci check_asan check_tsan check_valgrind ci-asan ci-tsan ci-valgrind
 
 all: $(LIB_DIR)/libcore.a
 	@echo "-----------------------------------------"
@@ -303,6 +319,14 @@ check_asan:
 	   exit 1; \
 	fi
 
+check_tsan:
+	@echo "🔍 TSan 설치 여부 확인..."
+	@echo "int main(){return 0;}" | $(CC) -fsanitize=thread -x c - -o /dev/null 2>/dev/null; \
+	if [ $$? -ne 0 ]; then \
+	   echo "❌ [ERROR] libtsan이 없습니다 (dnf install libtsan)"; \
+	   exit 1; \
+	fi
+
 check_valgrind:
 	@echo "🔍 Valgrind 설치 여부 확인..."
 	@if ! command -v valgrind > /dev/null; then \
@@ -317,7 +341,7 @@ ci-asan: check_asan clean_soft
 	@echo "=========================================================="
 	@rm -rf $(BIN_DIR)/asan
 	@mkdir -p $(BIN_DIR)/asan
-	@$(MAKE) clean_soft examples DEBUG=1 USE_ASAN=1 > /dev/null || (echo "❌ ASan용 빌드 실패!" && exit 1)
+	@$(MAKE) clean_soft examples DEBUG=1 USE_ASAN=1 USE_TSAN=0 > /dev/null || (echo "❌ ASan용 빌드 실패!" && exit 1)
 	@for t in $(CI_TESTS); do install -m 755 $(EXAMPLE_DIR)/$$t $(BIN_DIR)/asan/; done
 	@ASAN_PASS=0; ASAN_FAIL=0; \
 	for t in $(CI_TESTS); do \
@@ -334,9 +358,37 @@ ci-asan: check_asan clean_soft
 	START=$$(cat .ci_asan_timer); \
 	END=$$(date +%s); \
 	ELAPSED=$$((END - START)); \
-	echo "⏱️ ASan 소요 시간: $$ELAPSED초"; \
+	echo "⏱️ ASan 소요 시간: $${ELAPSED}초"; \
 	rm -f .ci_asan_timer; \
 	if [ $$ASAN_FAIL -ne 0 ]; then exit 1; fi
+
+ci-tsan: check_tsan clean_soft
+	@date +%s > .ci_tsan_timer
+	@echo "=========================================================="
+	@echo "  [TSan 모드] 빌드 및 데이터 레이스 사냥 가동"
+	@echo "=========================================================="
+	@rm -rf $(BIN_DIR)/tsan
+	@mkdir -p $(BIN_DIR)/tsan
+	@$(MAKE) clean_soft examples DEBUG=1 USE_TSAN=1 USE_ASAN=0 > /dev/null || (echo "❌ TSan용 빌드 실패!" && exit 1)
+	@for t in $(CI_TESTS); do install -m 755 $(EXAMPLE_DIR)/$$t $(BIN_DIR)/tsan/; done
+	@TSAN_PASS=0; TSAN_FAIL=0; \
+	for t in $(CI_TESTS); do \
+	   printf "▶ %-40s " $$t; \
+	   if ./$(BIN_DIR)/tsan/$$t > /dev/null 2>&1; then \
+	      printf "\033[32m[PASS] TSan\033[0m\n"; \
+	      TSAN_PASS=$$((TSAN_PASS+1)); \
+	   else \
+	      printf "\033[31m[FAIL] TSan Error\033[0m\n"; \
+	      TSAN_FAIL=$$((TSAN_FAIL+1)); \
+	   fi; \
+	done; \
+	echo "✅ TSan 결과 | PASS: $$TSAN_PASS  ❌ FAIL: $$TSAN_FAIL"; \
+	START=$$(cat .ci_tsan_timer); \
+	END=$$(date +%s); \
+	ELAPSED=$$((END - START)); \
+	echo "⏱️ TSan 소요 시간: $${ELAPSED}초"; \
+	rm -f .ci_tsan_timer; \
+	if [ $$TSAN_FAIL -ne 0 ]; then exit 1; fi
 
 ci-valgrind: check_valgrind clean_soft
 	@date +%s > .ci_val_timer
@@ -345,7 +397,7 @@ ci-valgrind: check_valgrind clean_soft
 	@echo "=========================================================="
 	@rm -rf $(BIN_DIR)/valgrind
 	@mkdir -p $(BIN_DIR)/valgrind
-	@$(MAKE) clean_soft examples DEBUG=1 USE_ASAN=0 > /dev/null || (echo "❌ Valgrind용 빌드 실패!" && exit 1)
+	@$(MAKE) clean_soft examples DEBUG=1 USE_ASAN=0 USE_TSAN=0 > /dev/null || (echo "❌ Valgrind용 빌드 실패!" && exit 1)
 	@for t in $(CORE_TESTS); do install -m 755 $(EXAMPLE_DIR)/$$t $(BIN_DIR)/valgrind/; done
 	@VAL_PASS=0; VAL_FAIL=0; \
 	for t in $(CORE_TESTS); do \
@@ -364,7 +416,7 @@ ci-valgrind: check_valgrind clean_soft
 	ELAPSED=$$((END - START)); \
 	MIN=$$((ELAPSED / 60)); \
 	SEC=$$((ELAPSED % 60)); \
-	echo "⏱️ Valgrind 소요 시간: $$MIN분 $$SEC초"; \
+	echo "⏱️ Valgrind 소요 시간: $${MIN}분 $${SEC}초"; \
 	rm -f .ci_val_timer; \
 	if [ $$VAL_FAIL -ne 0 ]; then exit 1; fi
 
@@ -374,6 +426,7 @@ ci:
 	@echo " 👑 전체 통합 CI 파이프라인 가동"
 	@echo "=========================================================="
 	@$(MAKE) ci-asan
+	@$(MAKE) ci-tsan
 	@$(MAKE) ci-valgrind
 	@START=$$(cat .ci_total_timer); \
 	END=$$(date +%s); \
@@ -381,7 +434,7 @@ ci:
 	MIN=$$((ELAPSED / 60)); \
 	SEC=$$((ELAPSED % 60)); \
 	echo ""; \
-	echo "🎉 [Iron Fortress CI 전체 통합 검증 완벽 통과] 총 소요 시간: $$MIN분 $$SEC초 BAAAAAAM!!!!"; \
+	echo "🎉 [Iron Fortress CI 전체 통합 검증 완벽 통과] 총 소요 시간: $${MIN}분 $${SEC}초 BAAAAAAM!!!!"; \
 	rm -f .ci_total_timer
 
 clean_bin:
