@@ -147,7 +147,7 @@ static void print_final_report(void) {
     }
 
     printf(" [3. 무결성 및 안정성 (Integrity)]\n");
-    printf(" 💎 메모리 누수 상태 (Valgrind) : 0 Bytes Leak Guaranteed!\n");
+    printf(" 💎 메모리 누수 상태 (Valgrind) : 이 프로그램은 측정하지 않음 (make ci-asan 또는 make ci-valgrind로 확인)\n");
     printf("───────────────────────────────────────────────────────────────\n\n");
 }
 
@@ -354,6 +354,7 @@ static void on_read(Socket* s, void* ctx) {
         event_loop_stop(loop);
     }
 }
+static ArrayList* accepted = NULL;
 static void on_accept(Socket* s, void* ctx) {
     char path[1024];
     (void)ctx;
@@ -362,8 +363,14 @@ static void on_accept(Socket* s, void* ctx) {
                 : (Socket*)((UnixSocket*)s)->accept((UnixSocket*)s, path);
     if (c) {
         c->on_readable = on_read;
-        loop->addSocket(loop, c, EV_READ);
-        /*  [패치 2] RELEASE((Object*)c); 제거!! (EventLoop가 끝날 때까지 생존 보장) */
+        int before = accepted->getSize(accepted);
+        accepted->add(accepted, (Object*)c);
+        int stored = accepted->getSize(accepted) > before;
+        RELEASE((Object*)c);
+        if (!stored || loop->addSocket(loop, c, EV_READ) != 0) {
+            printf("\n[FATAL] accept한 소켓 등록 실패!\n");
+            exit(1);
+        }
     }
 }
 static void libcore_main(void) {
@@ -374,6 +381,11 @@ static void libcore_main(void) {
     
     /*  [패치] 신규 EventLoop 생성 API 적용 */
     loop = event_loop_create();
+    accepted = new_ArrayList(2);
+    if (!loop || !accepted) {
+        printf("\n[FATAL] EventLoop 또는 소켓 목록 생성 실패!\n");
+        exit(1);
+    }
 
     Exception* err = NULL;
     char tcp_url[64], udp_url[64];
@@ -409,10 +421,11 @@ static void libcore_main(void) {
     
     pthread_join(tid, NULL);
 
+    RELEASE_NULL(loop);
+    RELEASE_NULL(accepted);
     RELEASE((Object*)ts);
     RELEASE((Object*)us);
     RELEASE((Object*)xs);
-    RELEASE((Object*)loop);
 
     lib_time_val = now_sec() - start;
     lib_mem_kb   = get_peak_rss_kb();
