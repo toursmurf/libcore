@@ -239,6 +239,7 @@ AsyncFile* new_AsyncFile(const char* path, bool rotate_daily) {
         return NULL;
     }
 
+    atomic_init(&self->running, false);
     Object_Init((Object*)self, &_asyncFileClass);
 
     if (!File_Init(&self->base, path)) {
@@ -253,7 +254,6 @@ AsyncFile* new_AsyncFile(const char* path, bool rotate_daily) {
     }
 
     self->rotate_daily = rotate_daily;
-    self->running      = false;
 
     self->writeAsync = AsyncFile_writeAsync;
     self->flush      = AsyncFile_flush;

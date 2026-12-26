@@ -4,6 +4,7 @@
 #include "file.h"
 #include "ring_buffer.h"
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 
 typedef struct AsyncFile AsyncFile;
@@ -17,7 +18,7 @@ struct AsyncFile {
     File          base;
     RingBuffer* queue;
     pthread_t     worker;
-    volatile bool running;
+    atomic_bool   running;
     bool          rotate_daily;
 
     int  (*writeAsync)(AsyncFile* self, const char* data, size_t len);
