@@ -20,6 +20,7 @@
 
 static int pass_count = 0;
 static int fail_count = 0;
+static int skip_count = 0;
 
 #define TEST(name, expr) do { \
     if (expr) { \
@@ -29,6 +30,11 @@ static int fail_count = 0;
         printf("  [FAIL] %s\n", name); \
         fail_count++; \
     } \
+} while(0)
+
+#define SKIP(name) do { \
+    printf("  [SKIP] %s\n", name); \
+    skip_count++; \
 } while(0)
 
 #define SECTION(name) printf("\n=== %s ===\n", name)
@@ -371,6 +377,7 @@ static void test_file_watcher(void) {
     TEST("onEvent", fw->callback == on_file_event);
 
     Path* watchPath = new_Path("/tmp/libcore_watch_test");
+#if defined(__linux__) || defined(__gnu_linux__)
     TEST("watch", fw->watch(fw, watchPath));
     RELEASE(watchPath);
 
@@ -384,6 +391,12 @@ static void test_file_watcher(void) {
     fw->poll(fw);
 
     TEST("event triggered", watcher_triggered > 0);
+#else
+    (void)watcher_triggered;
+    TEST("watch (unsupported -> false)", watchPath != NULL && !fw->watch(fw, watchPath));
+    RELEASE(watchPath);
+    SKIP("event triggered (Linux inotify only)");
+#endif
 
     fw->stop(fw);
     RELEASE(fw);
@@ -408,8 +421,8 @@ int main(void) {
     test_file_watcher();
 
     printf("\n==========================================\n");
-    printf("  결과: PASS %d / FAIL %d / TOTAL %d\n",
-           pass_count, fail_count, pass_count + fail_count);
+    printf("  결과: PASS %d / FAIL %d / SKIP %d / TOTAL %d\n",
+           pass_count, fail_count, skip_count, pass_count + fail_count + skip_count);
     printf("==========================================\n");
 
     if (fail_count == 0) {
