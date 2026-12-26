@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
 
@@ -16,7 +17,7 @@
 #include "object.h"
 
 // 스레드 제어용 전역 플래그
-static volatile bool g_running = true;
+static atomic_bool g_running = true;
 
 // 1. 큐에 담을 더미 패킷 구조체 (동적 할당용)
 typedef struct {
