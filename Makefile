@@ -101,6 +101,10 @@ HEAVY_TESTS	= \
 
 CI_TESTS	= $(CORE_TESTS) $(HEAVY_TESTS)
 
+# 외부 사이트에 접속하는 시험의 기능 실패만 판정에서 뺀다 (시험이름:종료코드).
+# 다른 종료 코드와 검사기(ASan/UBSan/TSan/Valgrind) 보고는 여기서도 FAIL이다.
+NET_EXPECT	= arc_http_client_test:255
+
 # ==========================================
 # [3] 공통 CFLAGS 및 LIBS
 # ==========================================
@@ -332,114 +336,89 @@ check_tsan:
 	fi
 
 check_valgrind:
+	@if [ "$(UNAME_S)" = "Darwin" ]; then \
+	   echo "❌ [ERROR] macOS에서는 Valgrind 단계를 지원하지 않습니다 (Linux에서 실행하십시오)"; \
+	   exit 1; \
+	fi
 	@echo "🔍 Valgrind 설치 여부 확인..."
 	@if ! command -v valgrind > /dev/null; then \
 	   echo "❌ [ERROR] Valgrind가 없습니다 (dnf install valgrind)"; \
 	   exit 1; \
 	fi
 
-ci-asan: check_asan clean_soft
-	@date +%s > .ci_asan_timer
-	@echo "=========================================================="
-	@echo "  [ASan 모드] 빌드 및 메모리 침범 쾌속 사냥 가동"
-	@echo "=========================================================="
-	@rm -rf $(BIN_DIR)/asan
-	@mkdir -p $(BIN_DIR)/asan
-	@$(MAKE) clean_soft examples DEBUG=1 USE_ASAN=1 USE_TSAN=0 > /dev/null || (echo "❌ ASan용 빌드 실패!" && exit 1)
-	@for t in $(CI_TESTS); do install -m 755 $(EXAMPLE_DIR)/$$t $(BIN_DIR)/asan/; done
-	@ASAN_PASS=0; ASAN_FAIL=0; \
-	for t in $(CI_TESTS); do \
-	   printf "▶ %-40s " $$t; \
-	   if ./$(BIN_DIR)/asan/$$t > /dev/null 2>&1; then \
-	      printf "\033[32m[PASS] ASan\033[0m\n"; \
-	      ASAN_PASS=$$((ASAN_PASS+1)); \
-	   else \
-	      printf "\033[31m[FAIL] ASan Error\033[0m\n"; \
-	      ASAN_FAIL=$$((ASAN_FAIL+1)); \
-	   fi; \
-	done; \
-	echo "✅ ASan 결과 | PASS: $$ASAN_PASS  ❌ FAIL: $$ASAN_FAIL"; \
-	START=$$(cat .ci_asan_timer); \
-	END=$$(date +%s); \
-	ELAPSED=$$((END - START)); \
-	echo "⏱️ ASan 소요 시간: $${ELAPSED}초"; \
-	rm -f .ci_asan_timer; \
-	if [ $$ASAN_FAIL -ne 0 ]; then exit 1; fi
+# ==========================================
+# [6] CI 실행부
+# ==========================================
+SAN_REPORT	= ERROR: AddressSanitizer|ERROR: LeakSanitizer|runtime error: |WARNING: ThreadSanitizer|FATAL: ThreadSanitizer
+# libcore.supp: OpenSSL이 직접 할당해 끝까지 들고 있는 메모리(reachable)만 제외한다
+VALGRIND_RUN	= valgrind --quiet --leak-check=full --show-leak-kinds=all \
+		  --errors-for-leak-kinds=all --suppressions=libcore.supp --error-exitcode=99
 
-ci-tsan: check_tsan clean_soft
-	@date +%s > .ci_tsan_timer
-	@echo "=========================================================="
-	@echo "  [TSan 모드] 빌드 및 데이터 레이스 사냥 가동"
-	@echo "=========================================================="
-	@rm -rf $(BIN_DIR)/tsan
-	@mkdir -p $(BIN_DIR)/tsan
-	@$(MAKE) clean_soft examples DEBUG=1 USE_TSAN=1 USE_ASAN=0 > /dev/null || (echo "❌ TSan용 빌드 실패!" && exit 1)
-	@for t in $(CI_TESTS); do install -m 755 $(EXAMPLE_DIR)/$$t $(BIN_DIR)/tsan/; done
-	@TSAN_PASS=0; TSAN_FAIL=0; \
-	for t in $(CI_TESTS); do \
-	   printf "▶ %-40s " $$t; \
-	   if ./$(BIN_DIR)/tsan/$$t > /dev/null 2>&1; then \
-	      printf "\033[32m[PASS] TSan\033[0m\n"; \
-	      TSAN_PASS=$$((TSAN_PASS+1)); \
-	   else \
-	      printf "\033[31m[FAIL] TSan Error\033[0m\n"; \
-	      TSAN_FAIL=$$((TSAN_FAIL+1)); \
-	   fi; \
-	done; \
-	echo "✅ TSan 결과 | PASS: $$TSAN_PASS  ❌ FAIL: $$TSAN_FAIL"; \
-	START=$$(cat .ci_tsan_timer); \
-	END=$$(date +%s); \
-	ELAPSED=$$((END - START)); \
-	echo "⏱️ TSan 소요 시간: $${ELAPSED}초"; \
-	rm -f .ci_tsan_timer; \
-	if [ $$TSAN_FAIL -ne 0 ]; then exit 1; fi
+# $(1) 이름  $(2) bin 하위 폴더  $(3) 시험 목록  $(4) make 옵션
+define CI_BUILD
+@rm -rf $(BIN_DIR)/$(2)
+@mkdir -p $(BIN_DIR)/$(2)/logs
+@$(MAKE) clean_soft > /dev/null
+@$(MAKE) examples DEBUG=1 $(4) > /dev/null || (echo "❌ $(1)용 빌드 실패!" && exit 1)
+@for t in $(3); do install -m 755 $(EXAMPLE_DIR)/$$t $(BIN_DIR)/$(2)/ || exit 1; done
+endef
 
-ci-valgrind: check_valgrind clean_soft
-	@date +%s > .ci_val_timer
-	@echo "=========================================================="
-	@echo " 🛡️ [Valgrind 모드] 빌드 및 1바이트 누수 정밀 추적"
-	@echo "=========================================================="
-	@rm -rf $(BIN_DIR)/valgrind
-	@mkdir -p $(BIN_DIR)/valgrind
-	@$(MAKE) clean_soft examples DEBUG=1 USE_ASAN=0 USE_TSAN=0 > /dev/null || (echo "❌ Valgrind용 빌드 실패!" && exit 1)
-	@for t in $(CORE_TESTS); do install -m 755 $(EXAMPLE_DIR)/$$t $(BIN_DIR)/valgrind/; done
-	@VAL_PASS=0; VAL_FAIL=0; \
-	for t in $(CORE_TESTS); do \
-	   printf "▶ %-40s " $$t; \
-	   if valgrind --leak-check=full --error-exitcode=1 --quiet ./$(BIN_DIR)/valgrind/$$t > /dev/null 2>&1; then \
-	      printf "\033[32m[PASS] 0 Bytes Leak\033[0m\n"; \
-	      VAL_PASS=$$((VAL_PASS+1)); \
-	   else \
-	      printf "\033[31m[FAIL] Leak Detected!\033[0m\n"; \
-	      VAL_FAIL=$$((VAL_FAIL+1)); \
-	   fi; \
-	done; \
-	echo "✅ Valgrind 결과 | PASS: $$VAL_PASS  ❌ FAIL: $$VAL_FAIL"; \
-	START=$$(cat .ci_val_timer); \
-	END=$$(date +%s); \
-	ELAPSED=$$((END - START)); \
-	MIN=$$((ELAPSED / 60)); \
-	SEC=$$((ELAPSED % 60)); \
-	echo "⏱️ Valgrind 소요 시간: $${MIN}분 $${SEC}초"; \
-	rm -f .ci_val_timer; \
-	if [ $$VAL_FAIL -ne 0 ]; then exit 1; fi
+# $(1) 이름  $(2) bin 하위 폴더  $(3) 시험 목록  $(4) 실행 명령 앞부분
+define CI_RUN
+@PASS=0; SAN=0; FUNC=0; NET=0; START=$$(date +%s); \
+for t in $(3); do \
+   LOG=$(BIN_DIR)/$(2)/logs/$$t.log; \
+   printf "▶ %-40s " $$t; \
+   $(4) ./$(BIN_DIR)/$(2)/$$t > $$LOG 2>&1; RC=$$?; \
+   grep -qE '$(SAN_REPORT)' $$LOG; G=$$?; \
+   if [ $$RC -eq 99 ] || [ $$G -eq 0 ]; then \
+      printf "\033[31m[FAIL] $(1) 검출 (exit %d)\033[0m  %s\n" $$RC $$LOG; SAN=$$((SAN+1)); \
+   elif [ $$G -ne 1 ]; then \
+      printf "\033[31m[FAIL] 로그 검사 실패 (exit %d)\033[0m  %s\n" $$RC $$LOG; FUNC=$$((FUNC+1)); \
+   elif [ $$RC -eq 0 ]; then \
+      printf "\033[32m[PASS] $(1)\033[0m\n"; PASS=$$((PASS+1)); \
+   else \
+      case " $(NET_EXPECT) " in \
+      *" $$t:$$RC "*) printf "\033[33m[NET ] 시험 실패, 판정 제외 (exit %d)\033[0m  %s\n" $$RC $$LOG; NET=$$((NET+1));; \
+      *) printf "\033[31m[FAIL] 시험 실패 (exit %d)\033[0m  %s\n" $$RC $$LOG; FUNC=$$((FUNC+1));; \
+      esac; \
+   fi; \
+done; \
+echo $$NET > $(BIN_DIR)/$(2)/net_fail; \
+ELAPSED=$$(($$(date +%s) - START)); \
+echo "$(1) 결과 | PASS: $$PASS  검출: $$SAN  시험 실패: $$FUNC  NET 실패: $$NET | $$((ELAPSED/60))분 $$((ELAPSED%60))초"; \
+[ $$((SAN+FUNC)) -eq 0 ]
+endef
 
+ci-asan: check_asan
+	$(call CI_BUILD,ASan,asan,$(CI_TESTS),USE_ASAN=1 USE_TSAN=0)
+	$(call CI_RUN,ASan,asan,$(CI_TESTS),)
+
+ci-tsan: check_tsan
+	$(call CI_BUILD,TSan,tsan,$(CI_TESTS),USE_ASAN=0 USE_TSAN=1)
+	$(call CI_RUN,TSan,tsan,$(CI_TESTS),)
+
+ci-valgrind: check_valgrind
+	$(call CI_BUILD,Valgrind,valgrind,$(CORE_TESTS),USE_ASAN=0 USE_TSAN=0)
+	$(call CI_RUN,Valgrind,valgrind,$(CORE_TESTS),$(VALGRIND_RUN))
+
+# 한 단계가 실패해도 나머지를 끝까지 돌리고 마지막에 판정한다
 ci:
-	@date +%s > .ci_total_timer
-	@echo "=========================================================="
-	@echo " 👑 전체 통합 CI 파이프라인 가동"
-	@echo "=========================================================="
-	@$(MAKE) ci-asan
-	@$(MAKE) ci-tsan
-	@$(MAKE) ci-valgrind
-	@START=$$(cat .ci_total_timer); \
-	END=$$(date +%s); \
-	ELAPSED=$$((END - START)); \
-	MIN=$$((ELAPSED / 60)); \
-	SEC=$$((ELAPSED % 60)); \
+	@rm -f $(BIN_DIR)/*/net_fail; \
+	A=PASS; T=PASS; V=PASS; START=$$(date +%s); \
+	$(MAKE) ci-asan || A=FAIL; \
+	$(MAKE) ci-tsan || T=FAIL; \
+	if [ "$(UNAME_S)" = "Darwin" ]; then V="SKIP (macOS)"; \
+	else $(MAKE) ci-valgrind || V=FAIL; fi; \
+	NET=$$(cat $(BIN_DIR)/*/net_fail 2>/dev/null | awk '{n+=$$1} END {print n+0}'); \
+	ELAPSED=$$(($$(date +%s) - START)); \
 	echo ""; \
-	echo "🎉 [Iron Fortress CI 전체 통합 검증 완벽 통과] 총 소요 시간: $${MIN}분 $${SEC}초 BAAAAAAM!!!!"; \
-	rm -f .ci_total_timer
+	echo "=========================================================="; \
+	echo " CI 종합 | ASan: $$A | TSan: $$T | Valgrind: $$V | $$((ELAPSED/60))분 $$((ELAPSED%60))초"; \
+	echo "=========================================================="; \
+	case "$$A$$T$$V" in *FAIL*) echo "❌ CI 실패. 로그: $(BIN_DIR)/<단계>/logs/"; exit 1;; esac; \
+	if [ $$NET -ne 0 ]; then echo "✅ 실행한 단계 모두 통과 (NET 실패 $${NET}건은 판정에서 제외)"; \
+	else echo "✅ 실행한 단계 모두 통과"; fi
 
 clean_bin:
 	@rm -rf $(BIN_DIR)
