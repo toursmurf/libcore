@@ -69,6 +69,15 @@ static Class AsyncLogger_Class = {
    Worker
    ========================= */
 
+/* 파일은 inner의 lock 안에서만 만진다. setLogFile이 그 사이에 닫을 수 있다 */
+static void flush_inner(Logger* inner) {
+    pthread_mutex_lock(&inner->lock);
+    if (inner->fileHandle) {
+        fflush(inner->fileHandle);
+    }
+    pthread_mutex_unlock(&inner->lock);
+}
+
 static void* worker_main(void* arg) {
     AsyncLogger* self = (AsyncLogger*)arg;
     size_t count = 0;
@@ -105,16 +114,12 @@ static void* worker_main(void* arg) {
         count++;
 
         if (count >= self->batch_size) {
-            if (self->inner->fileHandle) {
-                fflush(self->inner->fileHandle);
-            }
+            flush_inner(self->inner);
             count = 0;
         }
     }
 
-    if (self->inner->fileHandle) {
-        fflush(self->inner->fileHandle);
-    }
+    flush_inner(self->inner);
 
     return NULL;
 }
