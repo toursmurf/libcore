@@ -17,6 +17,7 @@ static bool rule_02_check_utf8(const unsigned char *s) {
             if (*s == 0xED && s[1] >= 0xA0) return false;
             s += 3;
         } else if ((*s & 0xF8) == 0xF0) {
+            if (*s > 0xF4) return false; /* U+10FFFF 초과 */
             if ((s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80 || (s[3] & 0xC0) != 0x80) return false;
             if (*s == 0xF0 && s[1] < 0x90) return false;
             if (*s == 0xF4 && s[1] >= 0x90) return false;
