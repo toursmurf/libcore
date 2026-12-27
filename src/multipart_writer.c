@@ -34,6 +34,11 @@ static const char* infer_mime_type(const char* filename) {
     return "application/octet-stream";
 }
 
+/* 필드 이름은 헤더의 따옴표 안에 그대로 들어간다. 따옴표, 역슬래시, 줄바꿈이 있으면 거부한다. */
+static bool is_valid_field_name(const char* name) {
+    return name && !strpbrk(name, "\"\\\r\n");
+}
+
 /* len바이트를 모두 보냈을 때만 true */
 static bool send_all(HttpTransport* transport, const void* buf, size_t len) {
     return HttpTransport_send(transport, buf, len) == (ssize_t)len;
@@ -91,6 +96,10 @@ static ssize_t process_multipart(HashMap* data, HashMap* files, const char* boun
                 String* k = (String*)keys->get(keys, i);
                 String* v = (String*)data->get(data, k->c_str(k));
                 if (k && v) {
+                    if (!is_valid_field_name(k->c_str(k))) {
+                        RELEASE((Object*)keys);
+                        return -1;
+                    }
                     len = emit_format(out, "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n",
                                       boundary, k->c_str(k), v->c_str(v));
                     if (len < 0 || !add_length(&total_len, (size_t)len)) {
@@ -114,6 +123,11 @@ static ssize_t process_multipart(HashMap* data, HashMap* files, const char* boun
 
                 if (k && f && f->filename) {
                     const char* fname_cstr = f->filename->c_str(f->filename);
+                    const char* ctype_cstr = f->content_type ? f->content_type->c_str(f->content_type) : NULL;
+                    if (!is_valid_field_name(k->c_str(k)) || (ctype_cstr && strpbrk(ctype_cstr, "\r\n"))) {
+                        RELEASE((Object*)keys);
+                        return -1;
+                    }
                     size_t file_actual_size = f->size;
 
                     if (f->data == NULL) {
@@ -129,7 +143,6 @@ static ssize_t process_multipart(HashMap* data, HashMap* files, const char* boun
                     char* safe_fname = multipart_filename_escape(fname_cstr);
                     if (!safe_fname) { RELEASE((Object*)keys); return -1; }
 
-                    const char* ctype_cstr = f->content_type ? f->content_type->c_str(f->content_type) : NULL;
                     const char* mime = ctype_cstr ? ctype_cstr : infer_mime_type(safe_fname);
 
                     len = emit_format(out,

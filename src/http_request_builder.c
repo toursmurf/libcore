@@ -102,14 +102,16 @@ char* json_escape(const char* str) {
     return buf;
 }
 
+/* 줄바꿈이 든 이름은 헤더를 깨뜨리므로 고치지 않고 NULL로 거부한다. */
 char* multipart_filename_escape(const char* str) {
     if (!str) return strdup("");
+    if (strpbrk(str, "\r\n")) return NULL;
     char* buf = (char*)malloc(strlen(str) * 2 + 1);
     if (!buf) return NULL; /*  NULL 방어막 완비! */
 
     char* p = buf;
     while (*str) {
-        if (*str == '\"' || *str == '\\' || *str == '\r' || *str == '\n') {
+        if (*str == '\"' || *str == '\\') {
             *p++ = '\\'; *p++ = *str;
         } else { *p++ = *str; }
         str++;
