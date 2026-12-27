@@ -5,6 +5,9 @@
 #include <string.h>
 #include <stdio.h>
 
+/* 경로의 ".", "..", 중복 '/'와 끝 '/'를 제자리에서 정리한다.
+ * '/'로 시작하면 결과도 '/'로 시작하고, 아니면 붙이지 않는다. 결과는 입력보다 길어지지 않는다.
+ * 더 올라갈 곳이 없는 ".."은 버린다. 문자열만 정리하며 파일 접근 권한을 검사하지 않는다. */
 void normalize_path(char* path) {
     if (!path || path[0] == '\0') return;
     char *input = strdup(path);
@@ -36,8 +39,8 @@ void normalize_path(char* path) {
         token = strtok_r(NULL, "/", &saveptr);
     }
 
-    path[0] = '/';
-    char* p = path + 1;
+    char* p = path;
+    if (*p == '/') p++;
     for (int i = 0; i < stack->getSize(stack); i++) {
         String* s = (String*)stack->get(stack, i);
         size_t slen = s->length_f(s);
