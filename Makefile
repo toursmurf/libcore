@@ -278,6 +278,7 @@ OBJ_COUNT	= $(words $(OBJS))
 EXAMPLE_SRCS	= $(wildcard $(EXAMPLE_DIR)/*.c)
 EXAMPLE_BINS	= $(EXAMPLE_SRCS:.c=)
 EX_COUNT	= $(words $(EXAMPLE_BINS))
+HDRS		= $(wildcard $(INC_DIR)/*.h)
 
 .PHONY: all clean clean_bin clean_soft test examples ci check_asan check_tsan check_valgrind ci-asan ci-tsan ci-valgrind
 
@@ -286,6 +287,9 @@ all: $(LIB_DIR)/libcore.a
 	@echo " Objects : $(OBJ_COUNT)"
 	@echo " Library : $(LIB_DIR)/libcore.a"
 	@echo "-----------------------------------------"
+
+# 헤더가 바뀌면 전부 다시 빌드한다
+$(OBJS) $(EXAMPLE_BINS): $(HDRS)
 
 $(LIB_DIR)/libcore.a: $(OBJS)
 	@mkdir -p $(LIB_DIR)
