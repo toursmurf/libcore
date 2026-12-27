@@ -1,6 +1,8 @@
 #include "vector.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <limits.h>
 
 // --- Iterator Helper ---
 void it_next(VectorIterator *it) { it->ptr++; }
@@ -8,19 +10,25 @@ Object* it_get(VectorIterator *it) { return *(it->ptr); }
 int it_neq(VectorIterator a, VectorIterator b) { return a.ptr != b.ptr; }
 
 // --- 내부 로직 ---
-static void resize(Vector *self, int new_capacity) {
-    Object **new_items = (Object**)realloc(self->items, sizeof(Object*) * new_capacity);
-    if (new_items) {
-        self->items = new_items;
-        self->capacity = new_capacity;
-    }
+/* 한 칸 이상 늘린다. 실패하면 0을 돌려주고 기존 내용은 그대로 둔다 */
+static int grow(Vector *self) {
+    if (self->capacity == INT_MAX) return 0;
+    int new_capacity = self->capacity > INT_MAX / 2 ? INT_MAX : self->capacity * 2;
+    if (new_capacity < 4) new_capacity = 4;
+    if ((size_t)new_capacity > SIZE_MAX / sizeof(Object*)) return 0;
+
+    Object **new_items = (Object**)realloc(self->items, sizeof(Object*) * (size_t)new_capacity);
+    if (!new_items) return 0;
+    self->items = new_items;
+    self->capacity = new_capacity;
+    return 1;
 }
 
 static void impl_push_back(Vector *self, Object *item) {
     pthread_mutex_lock(&self->mutex);
-    if (self->size == self->capacity) {
-        int new_cap = (self->capacity == 0) ? 4 : self->capacity * 2;
-        resize(self, new_cap);
+    if (self->size == self->capacity && !grow(self)) {
+        pthread_mutex_unlock(&self->mutex);
+        return; /* 추가하지 않고, 소유권도 갖지 않는다 */
     }
     //  [ARC] 소유권 획득! Vector가 요소를 꽉 쥡니다.
     self->items[self->size++] = RETAIN(item); 
@@ -99,14 +107,22 @@ const Class vectorClass = {
 
 /* [Constructor] */
 Vector *new_Vector(int initial_capacity) {
+    int capacity = initial_capacity > 0 ? initial_capacity : 4;
+    if ((size_t)capacity > SIZE_MAX / sizeof(Object*)) return NULL;
+
     Vector *v = (Vector *)malloc(sizeof(Vector));
     if (!v) return NULL;
 
+    v->items = (Object **)malloc(sizeof(Object *) * (size_t)capacity);
+    if (!v->items) {
+        free(v);
+        return NULL;
+    }
+
     Object_Init((Object*)v, &vectorClass);
-    
-    v->capacity = initial_capacity > 0 ? initial_capacity : 4;
+
+    v->capacity = capacity;
     v->size = 0;
-    v->items = (Object **)malloc(sizeof(Object *) * v->capacity);
     
     pthread_mutex_init(&v->mutex, NULL);
 
