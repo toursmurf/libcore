@@ -76,32 +76,33 @@ static Class Logger_Class = {
 extern char* safe_strdup(const char* src, size_t max_len);
 static void Logger_setLevel(Logger* self, int level) {
     pthread_mutex_lock(&self->lock);
-    self->level = level;
+    __atomic_store_n(&self->level, level, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&self->lock);
 }
 
 static void Logger_setLogFile(Logger* self, const char* path) {
+    /* path가 self->logFilePath일 수 있으므로, 새 값을 다 만든 뒤에 옛 값을 버린다.
+     * path가 NULL이거나 복사하지 못하면 파일을 열지 않는다 */
+    char* newPath = safe_strdup(path, 1024);
+    FILE* newFile = newPath ? fopen(path, "a") : NULL;
+
     pthread_mutex_lock(&self->lock);
 
-    if (self->fileHandle) {
-        fclose(self->fileHandle);
-        self->fileHandle = NULL;
-    }
+    char* oldPath = self->logFilePath;
+    FILE* oldFile = self->fileHandle;
 
-    if (self->logFilePath) {
-        free(self->logFilePath);
-    }
-
-    self->logFilePath = safe_strdup(path, 1024);;
-    self->fileHandle = fopen(path, "a");
-
-    if (self->fileHandle) {
-        self->toFile = true;
-    }
+    self->logFilePath = newPath;
+    self->fileHandle = newFile;
+    self->toFile = (newFile != NULL);
 
     pthread_mutex_unlock(&self->lock);
+
+    if (oldFile) fclose(oldFile);
+    free(oldPath);
 }
 
+/* 돌아온 뒤에도 다른 스레드에서 이전 Appender가 아직 실행 중일 수 있다.
+ * 로그를 쓰는 스레드가 모두 끝난 뒤에 이전 data를 해제해야 한다 */
 static void Logger_addAppender(
     Logger* self,
     LogAppenderCallback cb,
@@ -119,7 +120,7 @@ static void Logger_log_internal(
     const char* fmt,
     va_list args
 ) {
-    if (level < self->level) return;
+    if (level < __atomic_load_n(&self->level, __ATOMIC_RELAXED)) return;
 
     char buffer[1024];
     vsnprintf(buffer, sizeof(buffer), fmt, args);
@@ -134,13 +135,19 @@ static void Logger_log_internal(
         .message = buffer
     };
 
-    // lock 최소화
+    // 파일은 lock 안에서 쓴다. 쓰는 동안 setLogFile이 닫지 못한다
     pthread_mutex_lock(&self->lock);
 
-    FILE* fh = self->fileHandle;
     bool toConsole = self->toConsole;
     LogAppenderCallback appender = self->externalAppender;
     void* appenderData = self->appenderData;
+
+    // ✅ 파일 출력 수정: %" PRIu64 " -> [%s]
+    if (self->fileHandle) {
+        fprintf(self->fileHandle, "\n[%s][%s] %s\n",
+            time_str, level_str[level], buffer);
+        fflush(self->fileHandle);
+    }
 
     pthread_mutex_unlock(&self->lock);
 
@@ -149,13 +156,6 @@ static void Logger_log_internal(
 			printf("\n[%s][%s] %s\n",
         time_str, level_str[level], buffer);
     }
-
-    // ✅ 파일 출력 수정: %" PRIu64 " -> [%s]
-    if (fh) {
-      fprintf(fh, "\n[%s][%s] %s\n",
-        time_str, level_str[level], buffer);
-        fflush(fh);
-      }
 
     // 외부 Appender (lock 밖)
     if (appender) {
