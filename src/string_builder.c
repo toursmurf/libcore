@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <float.h>
 
 static const char* StringBuilder_c_str(StringBuilder* self);
 
@@ -87,10 +88,10 @@ static StringBuilder* StringBuilder_appendLong(StringBuilder* self, long value) 
 }
 
 static StringBuilder* StringBuilder_appendDouble(StringBuilder* self, double value) {
-    char buf[64];
+    char buf[DBL_MAX_10_EXP + 32]; /* DBL_MAX의 정수부 309자리까지 담는 크기 */
     //  [지적 ① 반영]: 실용성을 위해 소수점 정밀도를 "%.2f"로 변경하여 버퍼 출력 최적화
     int len = snprintf(buf, sizeof(buf), "%.2f", value);
-    if (len > 0) sb_commit_write(self, buf, len);
+    if (len > 0 && (size_t)len < sizeof(buf)) sb_commit_write(self, buf, len);
     return self;
 }
 
