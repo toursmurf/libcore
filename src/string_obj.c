@@ -51,12 +51,30 @@ static char* str_replace_all(const char* source, const char* target, const char*
     return result;
 }
 
-static int get_utf8_char_len(unsigned char c) {
-    if ((c & 0x80) == 0) return 1;
-    if ((c & 0xE0) == 0xC0) return 2;
-    if ((c & 0xF0) == 0xE0) return 3;
-    if ((c & 0xF8) == 0xF0) return 4;
-    return 1;
+/* s에서 시작하는 글자의 바이트 수. 올바른 UTF-8 글자가 아니면 1을 돌려준다. */
+static int get_utf8_char_len(const char* str, int remain) {
+    const unsigned char* s = (const unsigned char*)str;
+    unsigned char lo = 0x80, hi = 0xBF; /* 둘째 바이트의 허용 범위 */
+    int n;
+
+    if (s[0] >= 0xC2 && s[0] <= 0xDF) {
+        n = 2;
+    } else if (s[0] >= 0xE0 && s[0] <= 0xEF) {
+        n = 3;
+        if (s[0] == 0xE0) lo = 0xA0; /* 짧게 쓸 수 있는 글자 */
+        if (s[0] == 0xED) hi = 0x9F; /* 서로게이트 */
+    } else if (s[0] >= 0xF0 && s[0] <= 0xF4) {
+        n = 4;
+        if (s[0] == 0xF0) lo = 0x90; /* 짧게 쓸 수 있는 글자 */
+        if (s[0] == 0xF4) hi = 0x8F; /* U+10FFFF 초과 */
+    } else {
+        return 1;
+    }
+    if (n > remain || s[1] < lo || s[1] > hi) return 1;
+    for (int i = 2; i < n; i++) {
+        if ((s[i] & 0xC0) != 0x80) return 1;
+    }
+    return n;
 }
 
 /* =========================================
@@ -206,7 +224,7 @@ static String* impl_reverse(String* self) {
     dest_raw[len] = '\0';
     int src_idx = 0, dest_idx = len;
     while (src_idx < len) {
-        int char_len = get_utf8_char_len((unsigned char)self->value[src_idx]);
+        int char_len = get_utf8_char_len(self->value + src_idx, len - src_idx);
         dest_idx -= char_len;
         memcpy(dest_raw + dest_idx, self->value + src_idx, char_len);
         src_idx += char_len;
