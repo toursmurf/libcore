@@ -797,7 +797,7 @@ Unix 도메인 소켓. 프로세스 간 통신 (IPC).
 | `[OWNED] UnixSocket*` | `new_UnixServer(const char* path)` | Unix 서버 소켓 생성 + bind + listen |
 | `[OWNED] UnixSocket*` | `new_UnixClient(const char* path)` | Unix 클라이언트 소켓 생성 + connect |
 | `[OWNED] UnixSocket*` | `new_UnixSocket_from_fd(int fd)` | 기존 fd로 소켓 래핑 |
-| `[OWNED] UnixSocket*` | `self->accept(UnixSocket* self, char* path)` | 클라이언트 연결 수락 |
+| `[OWNED] UnixSocket*` | `self->accept(UnixSocket* self, char* path)` | 클라이언트 연결 수락. `path`는 `NULL`이거나 108바이트 이상 |
 
 ---
 

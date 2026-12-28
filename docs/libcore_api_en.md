@@ -796,7 +796,7 @@ Unix domain socket. Inter-process communication (IPC).
 | `[OWNED] UnixSocket*` | `new_UnixServer(const char* path)` | Create Unix server socket + bind + listen |
 | `[OWNED] UnixSocket*` | `new_UnixClient(const char* path)` | Create Unix client socket + connect |
 | `[OWNED] UnixSocket*` | `new_UnixSocket_from_fd(int fd)` | Wrap existing fd |
-| `[OWNED] UnixSocket*` | `self->accept(UnixSocket* self, char* path)` | Accept client connection |
+| `[OWNED] UnixSocket*` | `self->accept(UnixSocket* self, char* path)` | Accept client connection. `path` must be `NULL` or at least 108 bytes |
 
 ---
 

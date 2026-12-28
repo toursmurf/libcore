@@ -409,6 +409,7 @@ UdpSocket* new_UdpClient(void);                              // [OWNED]
 // Unix Domain
 UnixSocket* new_UnixServer(const char* path);                // [OWNED]
 UnixSocket* new_UnixClient(const char* path);                // [OWNED]
+UnixSocket* self->accept(self, char* path);                  // [OWNED] path: NULL 또는 108바이트 이상
 
 // SSL/TLS
 SslSocket* new_SslClient(const char* host, int port);        // [OWNED]
@@ -984,6 +985,15 @@ void     self->clear(self)
 size_t   self->dataLen(self)
 uint32_t self->getWriteCnt(self)
 ```
+
+- 한 이름은 한 프로세스가 한 번만 `create=true`로 생성하고, 나머지는 생성이 끝난 뒤에 `create=false`로 엽니다. 여러 프로세스가 함께 생성하는 것은 지원하지 않습니다.
+- 이미 있는 이름으로 생성하면 이어 쓰면서 내용을 비웁니다. 크기는 줄이지 않습니다. 세마포어는 새로 만들므로 먼저 열어 둔 쪽과는 `lock`이 이어지지 않습니다.
+- **크기:** `create=true`인 객체는 요청한 크기까지만 쓰고 읽습니다. `create=false`인 객체는 열었을 때의 실제 크기(그때까지의 생성이 정한 가장 큰 크기. 실패한 생성도 늘릴 수 있습니다)를 쓰고, 나중에 커져도 바뀌지 않습니다. 이때 인자 `size`는 쓰지 않지만 검사는 같습니다(0이거나 `PTRDIFF_MAX - sizeof(ShmHeader)`를 넘으면 `NULL`). 크기가 다른 객체가 섞이면 작은 쪽은 자기 크기까지만 읽습니다.
+- **비우는 범위:** 다시 생성하면 길이, 쓰기 횟수, 요청한 크기까지 비웁니다. 그 뒤의 바이트는 남지만 길이가 0이므로 `read`로는 읽히지 않습니다.
+- **다시 생성하다 실패하면:** 이미 있던 것을 지우지는 않습니다. 다만 어디서 실패했는지에 따라 실제 크기가 늘었거나, 내용이 비워졌거나, 세마포어의 이름이 없어져 새로 열지 못할 수 있습니다.
+- 이름은 `\0`을 포함해 64바이트까지입니다(macOS는 27자). 실패하면 `NULL`을 돌려줍니다.
+- `write`, `read`, `clear`, `getWriteCnt`는 `lock`과 `unlock` 사이에서 부릅니다. 스스로 락을 잡지 않습니다.
+- `lock`은 신호로는 풀리지 않습니다. 그 밖의 실패는 호출자에게 알리지 못합니다.
 
 ---
 
