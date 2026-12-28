@@ -42,3 +42,5 @@ app.conf
 /examples/*.dSYM/
 # CI 타이머
 /.ci_*_timer
+# 예제가 남기는 로그
+*.log
