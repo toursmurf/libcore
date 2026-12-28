@@ -6,7 +6,64 @@
 #include <sys/un.h>
 #include <errno.h>
 #include <fcntl.h> /*  [패치] fcntl 추가 */
+#include <stdbool.h>
 #include <stddef.h>
+#include <sys/stat.h>
+
+/* 공개 구조체는 그대로 두고, bind로 만든 소켓 파일을 알아볼 정보만 뒤에 붙인다.
+ * UnixSocket은 모두 new_UnixSocket_from_fd에서 할당한다 */
+typedef struct {
+    UnixSocket pub;
+    void (*base_close)(Socket* s);
+    bool  owns_file;
+    dev_t dev;
+    ino_t ino;
+    pid_t pid;
+} UnixSocketImpl;
+
+/* bound_path가 어떤 소켓 경로보다도 작지 않은지 컴파일할 때 확인한다 (작으면 배열 크기가 -1이 됨) */
+typedef char bound_path_holds_any_socket_path[
+    sizeof(((UnixSocket*)0)->bound_path) >= sizeof(((struct sockaddr_un*)0)->sun_path) ? 1 : -1];
+
+/* 주소에 다 들어가지 않는 경로는 자르지 않고 거부한다.
+ * 빈 경로도 거부한다. Linux에서는 파일이 아닌 추상 소켓이 된다 */
+static int set_address(struct sockaddr_un* addr, const char* path) {
+    size_t len = strlen(path);
+    if (len == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (len >= sizeof(addr->sun_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    memcpy(addr->sun_path, path, len);
+    return 0;
+}
+
+/* 이 객체가 bind로 만든 파일일 때만 지운다. 같은 경로를 다른 서버가 이어받았거나
+ * fork한 자식이 부른 경우에는 남긴다. 닫기 전에 불러야 inode가 재사용되지 않는다.
+ * 확인하지 못하면(이미 없거나 권한이 없으면) 지우지 않고, 호출자의 errno를 바꾸지 않는다 */
+static void remove_socket_file(UnixSocketImpl* self) {
+    struct stat st;
+    int err = errno;
+    if (!self->owns_file) return;
+    self->owns_file = false;
+    if (self->pid == getpid() && lstat(self->pub.bound_path, &st) == 0 &&
+        st.st_dev == self->dev && st.st_ino == self->ino) {
+        unlink(self->pub.bound_path);
+    }
+    errno = err;
+}
+
+static void UnixSocket_close_impl(Socket* s) {
+    if (!s) return;
+    UnixSocketImpl* self = (UnixSocketImpl*)s;
+    remove_socket_file(self);
+    self->base_close(s);
+}
 
 // [1] 시그니처 수정: Object* 로 고정 (경고 해결)
 static void UnixSocket_finalize(Object* obj) {
@@ -30,18 +87,32 @@ const Class* unix_socket_class_ptr(void) {
 static int UnixSocket_bind_impl(Socket* s, const char* path, int port) {
     (void)port;
     if (!s || !path) return -1;
-    UnixSocket* self = (UnixSocket*)s;
+    UnixSocketImpl* self = (UnixSocketImpl*)s;
 
-    struct sockaddr_un addr = {0};
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    /* 이미 bind했으면 아래에서 자기 파일부터 지우게 되므로 여기서 끝낸다 */
+    if (self->pub.bound_path[0] != '\0') {
+        errno = EINVAL;
+        return -1;
+    }
 
-    unlink(path);
+    struct sockaddr_un addr;
+    if (set_address(&addr, path) != 0) return -1;
+
+    /* 전에 남은 소켓 파일만 지운다. 일반 파일이면 bind가 실패하게 둔다 */
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode)) unlink(path);
+
     int ret = bind(s->fd, (struct sockaddr*)&addr, sizeof(addr));
 
     if (ret == 0) {
         // 성공 시 나중에 지우기 위해 경로 저장
-        strncpy(self->bound_path, path, sizeof(self->bound_path) - 1);
+        memcpy(self->pub.bound_path, addr.sun_path, sizeof(addr.sun_path));
+        if (lstat(path, &st) == 0) {
+            self->dev = st.st_dev;
+            self->ino = st.st_ino;
+            self->pid = getpid();
+            self->owns_file = true;
+        }
     }
     return ret;
 }
@@ -55,9 +126,8 @@ static int UnixSocket_connect_impl(Socket* s, const char* path, int port) {
     (void)port;
     if (!s || !path) return -1;
 
-    struct sockaddr_un addr = {0};
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    struct sockaddr_un addr;
+    if (set_address(&addr, path) != 0) return -1;
 
     int res = connect(s->fd, (struct sockaddr*)&addr, sizeof(addr));
     if (res < 0 && errno == EINPROGRESS) return SOCKET_WOULD_BLOCK;
@@ -106,8 +176,9 @@ static UnixSocket* UnixSocket_accept_impl(UnixSocket* self, char* path) {
 
 UnixSocket* new_UnixSocket_from_fd(int fd) {
     if (fd < 0) return NULL;
-    UnixSocket* self = (UnixSocket*)calloc(1, sizeof(UnixSocket));
-    if (!self) return NULL;
+    UnixSocketImpl* impl = (UnixSocketImpl*)calloc(1, sizeof(UnixSocketImpl));
+    if (!impl) return NULL;
+    UnixSocket* self = &impl->pub;
 
     // [수정] 인자 3개: SOCKET_UNIX 명시
     Socket_init_base(&self->base, fd, SOCKET_UNIX);
@@ -117,6 +188,8 @@ UnixSocket* new_UnixSocket_from_fd(int fd) {
     self->base.bind    = UnixSocket_bind_impl;
     self->base.listen  = UnixSocket_listen_impl;
     self->base.connect = UnixSocket_connect_impl;
+    impl->base_close   = self->base.close;
+    self->base.close   = UnixSocket_close_impl;
     self->accept       = UnixSocket_accept_impl;
 
     return self;
