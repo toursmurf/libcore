@@ -132,12 +132,54 @@ static const Class _shmClass = {
     .finalize = SharedMemory_finalize
 };
 
+/* 적어도 size바이트로 만든다. 더 크면 그대로 둔다. 줄이면 쓰고 있던 프로세스가
+ * 매핑 밖을 건드리게 되므로, 다른 생성자와 겹쳐도 줄어들지 않는 방법만 쓴다 */
+static int ensure_size(int fd, off_t size) {
+#if defined(__linux__)
+    /* 늘리기만 하고, 공간이 모자라면 여기서 ENOSPC로 끝난다 */
+    int err;
+    do {
+        err = posix_fallocate(fd, 0, size);
+    } while (err == EINTR);
+    if (err != 0) {
+        errno = err;
+        return -1;
+    }
+    return 0;
+#else
+    /* macOS는 공유 메모리의 크기를 한 번만 정할 수 있다. 다른 생성자가 먼저 정했으면 그 크기를 본다 */
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size >= size) return 0;
+    if (ftruncate(fd, size) == 0) return 0;
+    int err = errno;
+    if (fstat(fd, &st) == 0 && st.st_size >= size) return 0;
+    errno = err;
+    return -1;
+#endif
+}
+
+/* 생성을 그만둔다. 이번 호출이 새로 만든 공유 메모리만 지우고, 이미 있던 것은 남긴다 */
+static SharedMemory* give_up(SharedMemory* self, bool created) {
+    int err = errno;
+    if (created) {
+        shm_unlink(self->name);
+    }
+    RELEASE((Object*)self);
+    errno = err;
+    return NULL;
+}
+
 SharedMemory* new_SharedMemory(const char* name, size_t size, bool create) {
     if (!name || size == 0) {
         return NULL;
     }
     if (size > (size_t)PTRDIFF_MAX - sizeof(ShmHeader)) {
         errno = EINVAL;
+        return NULL;
+    }
+    /* 이름이 잘리면 해제할 때 다른 이름을 지우게 된다 */
+    if (strlen(name) >= sizeof(((SharedMemory*)0)->name)) {
+        errno = ENAMETOOLONG;
         return NULL;
     }
 
@@ -155,39 +197,45 @@ SharedMemory* new_SharedMemory(const char* name, size_t size, bool create) {
     self->shm_fd   = -1;
     self->addr     = NULL;
     self->sem      = NULL;
-    self->is_owner = create;
+    self->is_owner = false; /* 끝까지 성공한 뒤에 정한다 */
 
     size_t total_size = sizeof(ShmHeader) + size;
 
-    int flags = create ? (O_CREAT | O_RDWR) : O_RDWR;
-
-    self->shm_fd = shm_open(name, flags, 0666);
+    bool created = false;
+    if (create) {
+        self->shm_fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
+        created = self->shm_fd >= 0;
+        if (!created && errno == EEXIST) {
+            self->shm_fd = shm_open(name, O_CREAT | O_RDWR, 0666);
+        }
+    } else {
+        self->shm_fd = shm_open(name, O_RDWR, 0666);
+    }
     if (self->shm_fd < 0) {
-        RELEASE((Object*)self);
-        return NULL;
+        return give_up(self, created);
     }
 
     if (create) {
-        if (ftruncate(self->shm_fd, (off_t)total_size) < 0) {
-            RELEASE((Object*)self);
-            return NULL;
+        if (ensure_size(self->shm_fd, (off_t)total_size) < 0) {
+            return give_up(self, created);
         }
     } else {
         struct stat st;
-        if (fstat(self->shm_fd, &st) == 0 && st.st_size > (off_t)sizeof(ShmHeader)) {
-            total_size = (size_t)st.st_size;
-            self->size = total_size - sizeof(ShmHeader);
-        } else {
-            RELEASE((Object*)self);
-            return NULL;
+        if (fstat(self->shm_fd, &st) < 0) {
+            return give_up(self, created);
         }
+        if (st.st_size <= (off_t)sizeof(ShmHeader)) {
+            errno = EINVAL;
+            return give_up(self, created);
+        }
+        total_size = (size_t)st.st_size;
+        self->size = total_size - sizeof(ShmHeader);
     }
 
     self->addr = mmap(NULL, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, self->shm_fd, 0);
     if (self->addr == MAP_FAILED) {
         self->addr = NULL;
-        RELEASE((Object*)self);
-        return NULL;
+        return give_up(self, created);
     }
 
     if (create) {
@@ -203,9 +251,10 @@ SharedMemory* new_SharedMemory(const char* name, size_t size, bool create) {
 
     if (self->sem == SEM_FAILED) {
         self->sem = NULL;
-        RELEASE((Object*)self);
-        return NULL;
+        return give_up(self, created);
     }
+
+    self->is_owner = create;
 
     self->write       = SharedMemory_write;
     self->read        = SharedMemory_read;
