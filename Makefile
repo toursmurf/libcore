@@ -256,7 +256,7 @@ endif
 # Banner
 # ==========================================
 $(info =========================================)
-$(info  libcore Build Configuration (v1.8.2))
+$(info  libcore Build Configuration (v1.8.3))
 $(info =========================================)
 $(info  Target OS  : $(TARGET_OS))
 $(info  OS Info    : $(OS_INFO))
