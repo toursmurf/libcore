@@ -27,7 +27,7 @@ struct SharedMemory {
     /* write, read, clear, getWriteCnt는 lock과 unlock 사이에서 부른다. 스스로 락을 잡지 않는다 */
     bool     (*write)      (SharedMemory* self, const void* data, size_t len);
     size_t   (*read)       (SharedMemory* self, void* buf, size_t buf_len);
-    void     (*lock)       (SharedMemory* self);
+    void     (*lock)       (SharedMemory* self); /* 신호로는 풀리지 않는다. 그 밖의 실패는 알리지 못한다 */
     void     (*unlock)     (SharedMemory* self);
     void     (*clear)      (SharedMemory* self);
     size_t   (*dataLen)    (SharedMemory* self);

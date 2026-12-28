@@ -28,7 +28,9 @@ static void SharedMemory_lock(SharedMemory* self) {
     if (!self || !self->sem) {
         return;
     }
-    sem_wait(self->sem);
+    /* 신호로 깨어나면 락을 얻은 것이 아니므로 다시 기다린다 */
+    while (sem_wait(self->sem) == -1 && errno == EINTR) {
+    }
 }
 
 static void SharedMemory_unlock(SharedMemory* self) {
