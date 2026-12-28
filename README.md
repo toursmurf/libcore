@@ -6,23 +6,21 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Valgrind](https://img.shields.io/badge/Valgrind-clean-brightgreen)](/)
 [![Platform](https://img.shields.io/badge/Platform-Rocky%20Linux%20%7C%20macOS-lightgrey)](/)
-[![Version](https://img.shields.io/badge/Version-v1.8.1-orange)](/)
+[![Version](https://img.shields.io/badge/Version-v1.8.3-orange)](/)
 
 ---
 
 ## 한 줄로 / In One Line
 
 ```text
-🇰🇷 C99 기반 서버 런타임 프레임워크.
+🇰🇷 C99와 GNU 확장으로 만든 서버 런타임 프레임워크.
      EventLoop + ThreadPool + 참조 카운팅 메모리 관리로
      고성능 서버 애플리케이션을 빠르게 만들 수 있습니다.
 
-🇬🇧 A C99 server runtime framework.
+🇬🇧 A server runtime framework written in C99 with GNU extensions.
      Build high-performance server applications quickly with
      EventLoop + ThreadPool + reference-counted memory management.
 ```
-
----
 
 ---
 
@@ -41,7 +39,7 @@ C 언어로 서버를 만들면 반복해서 만나게 되는 문제들이 있�
 → TCP / UDP / Unix / SSL 별도 처리
 → HTTP / WebSocket / Router 반복 구현
 
-libcore는 이런 반복 작업을 하나의 C99 서버 런타임으로 묶습니다.
+libcore는 이런 반복 작업을 하나의 C 서버 런타임으로 묶습니다.
 
 
 🇬🇧
@@ -57,7 +55,7 @@ C server development repeatedly involves the same problems:
 → Reimplementing HTTP / WebSocket / routing layers
 
 libcore brings these components together
-into a reusable C99 server runtime.
+into a reusable C server runtime.
 ```
 
 ---
@@ -66,7 +64,7 @@ into a reusable C99 server runtime.
 
 ```text
 ┌──────────────────────────────────────────────────────────┐
-│                     libcore v1.8.1                      │
+│                      libcore v1.8.3                      │
 ├──────────────────────────────────────────────────────────┤
 │                                                          │
 │   ┌─────────────────┐      ┌─────────────────────────┐   │
@@ -106,7 +104,7 @@ into a reusable C99 server runtime.
 
 | 특징 / Feature | 설명 / Description |
 |---|---|
-| **EventLoop** | Linux: epoll / macOS: kqueue — OS 자동 감지 |
+| **EventLoop** | Linux: epoll (liburing이 있으면 io_uring) / macOS: kqueue — 자동 감지 |
 | **Reference-counted Memory** | RETAIN / RELEASE 기반 객체 수명 관리 |
 | **Socket 추상화** | TCP / UDP / Unix / SSL 통합 인터페이스 |
 | **ThreadPool** | 작업 큐 기반 ThreadPool |
@@ -120,7 +118,7 @@ into a reusable C99 server runtime.
 | **TextEncoder** | HTML escape / URL encode / Base64 / Zero-Alloc API |
 | **RDB Support** | MySQL / MariaDB / PostgreSQL / SQLite |
 | **SNMP** | ASN.1 / CoreSNMP / SNMP Walk |
-| **Cross Platform** | Rocky Linux epoll / macOS kqueue |
+| **Cross Platform** | Rocky Linux epoll, io_uring / macOS kqueue |
 
 ---
 
@@ -143,11 +141,11 @@ The operating system and EventLoop backend are selected automatically.
 
 ```text
 =========================================
- libcore Build Configuration (v1.8.1)
+ libcore Build Configuration (v1.8.3)
 =========================================
  Target OS  : Linux
  Backend    : epoll
- OpenSSL    : 3.5.1
+ OpenSSL    : 3.5.8
 =========================================
 ```
 
@@ -155,11 +153,11 @@ The operating system and EventLoop backend are selected automatically.
 
 ```text
 =========================================
- libcore Build Configuration (v1.8.1)
+ libcore Build Configuration (v1.8.3)
 =========================================
  Target OS  : macOS
  Backend    : kqueue
- OpenSSL    : 3.6.3
+ OpenSSL    : 4.1.1
 =========================================
 ```
 
@@ -304,15 +302,16 @@ RELEASE((Object*)list);                      /* list + str cleanup */
 ```text
 Collections
     ArrayList / HashMap / Hashtable / Queue / Stack
-    Vector / List / LinkedList / BTree / Tree / JSON
+    Vector / List / LinkedList / Tree / JSON
+    BTree (insert / search / clear, no single-key removal)
 
 Concurrency
     Thread / ThreadPool / Semaphore
-    RingBuffer / Mutex / RWLock / CondVar
+    RingBuffer / SharedMemory
 
 Network
     Socket / TcpSocket / UdpSocket / UnixSocket / SslSocket
-    EventLoop / Timer / Scheduler / ByteBuffer
+    EventLoop / Timer / Scheduler / CronScheduler / ByteBuffer
 
 HTTP Layer
     HttpServer / HttpClient / HttpTransport
@@ -320,7 +319,7 @@ HTTP Layer
     PathValidator / StringBuilder / TextEncoder
 
 File / IO
-    Path / File / Directory / FileWatcher
+    Path / File / Directory / FileWatcher (Linux only)
     MappedFile / FileUtil / AsyncFile
 
 Application
@@ -344,11 +343,11 @@ WebBoard
 
 # 예제 목록 / Examples
 
-> 아래 표는 대표 예제만 표시합니다. 전체 54개 예제는
+> 아래 표는 대표 예제만 표시합니다. 전체 58개 예제는
 > [docs/examples.ko.md](docs/examples.ko.md)를 참고하세요.
 >
 > The table below lists selected examples only.
-> See [docs/examples.en.md](docs/examples.en.md) for the complete set of 54 examples.
+> See [docs/examples.en.md](docs/examples.en.md) for the complete set of 58 examples.
 
 | 파일 / File | 설명 / Description |
 |---|---|
@@ -357,7 +356,7 @@ WebBoard
 | `arc_reactor_multi_server.c` | TCP + UDP + Unix multiplexing |
 | `arc_http_client_test.c` | HTTPS Client |
 | `arc_process_agent.c` | Process monitoring agent |
-| `arc_thread_test.c` | Thread / ThreadPool test |
+| `arc_thread_test.c` | Thread test |
 | `arc_scheduler_system_monitor.c` | Periodic monitoring |
 | `arc_json_test.c` | JSON parser |
 | `arc_crypto_integration_test.c` | SHA / AES crypto |
@@ -391,7 +390,7 @@ macOS Apple Silicon
 
 # 🚀 WebBoard Demo — Multi-RDB Support
 
-libcore v1.8.1 WebBoard는 동일한 애플리케이션 코드에서
+libcore WebBoard는 동일한 애플리케이션 코드에서
 
 ```text
 MySQL / MariaDB
@@ -521,6 +520,8 @@ using libcore CoreSNMP / ASN.1 components.
 
 | 버전 / Version | 주요 내용 / Highlights |
 |---|---|
+| **v1.8.3** | Stability release: memory-safety and data-race fixes (HTTP, String, Logger, Vector, Unix socket, SharedMemory), macOS Semaphore backend, `make ci` for ASan / TSan / Valgrind |
+| **v1.8.2** | CronScheduler lifecycle hardening |
 | **v1.8.1** | Foundation & Security Hardening Release |
 | **v1.8.0** | io_uring modified |
 | **v1.7.2** | WebBoard multi-RDB (MySQL / PostgreSQL / SQLite), real-time WebSocket demos: PixelBoard and ToosType |
@@ -540,7 +541,7 @@ using libcore CoreSNMP / ASN.1 components.
 
 | OS | Backend | Status |
 |---|---|---|
-| Rocky Linux 8.10 / 9.x (64-bit) | epoll | ✅ Tested |
+| Rocky Linux 8.10 / 9.x (64-bit) | epoll (io_uring with liburing) | ✅ Tested |
 | macOS Apple Silicon | kqueue | ✅ Tested |
 | Windows | IOCP | 🔜 Planned |
 
@@ -550,8 +551,12 @@ using libcore CoreSNMP / ASN.1 components.
 Ubuntu / Debian / macOS Intel / Other Linux distributions
 ```
 
-> Other environments may work, but have not been independently
-> verified for libcore v1.8.0.
+> v1.8.3은 Rocky Linux 9.8 (aarch64)과 macOS 27 (Apple Silicon)에서 `make ci`로 확인했습니다.
+> Rocky Linux 8.10은 이전 버전에서 확인했습니다.
+>
+> v1.8.3 was checked with `make ci` on Rocky Linux 9.8 (aarch64) and macOS 27 (Apple Silicon).
+> Rocky Linux 8.10 was tested with earlier versions. Other environments may work,
+> but have not been independently verified.
 
 ---
 
@@ -563,7 +568,10 @@ Ubuntu / Debian / macOS Intel / Other Linux distributions
 | [docs/coding_guide_en.md](docs/coding_guide_en.md) | English Coding Guide |
 | [docs/CODING_CONTRACT_KO.md](docs/CODING_CONTRACT_KO.md) | Korean Coding Contract |
 | [docs/CODING_CONTRACT_EN.md](docs/CODING_CONTRACT_EN.md) | English Coding Contract |
-| [docs/libcore_v1.8.0_API_Reference.md](docs/libcore_v1.8.0_API_Reference.md) | v1.8.0 API Reference |
+| [docs/libcore_api_ko.md](docs/libcore_api_ko.md) | Korean Core API Reference |
+| [docs/libcore_api_en.md](docs/libcore_api_en.md) | English Core API Reference |
+| [docs/libcore_v1.7.2_API_Reference.md](docs/libcore_v1.7.2_API_Reference.md) | v1.7.2 API Reference |
+| [docs/libcore_webboard_architecture.md](docs/libcore_webboard_architecture.md) | WebBoard Architecture |
 | [docs/libcore_v1_class_diagram.md](docs/libcore_v1_class_diagram.md) | Class Diagram |
 | [docs/mysql_setup.md](docs/mysql_setup.md) | MySQL Setup |
 | [docs/examples.ko.md](docs/examples.ko.md) | Korean Examples Guide |
@@ -581,11 +589,15 @@ OS
 Compiler
     GCC 9+ / Clang 10+
 
+Language
+    C99 with GNU extensions (-std=gnu99 or newer GNU mode)
+    Strict ISO mode (-std=c99 -pedantic-errors) is not supported
+
 Build
     GNU Make
 
 SSL
-    OpenSSL 3.x
+    OpenSSL 3.x / 4.x
 
 Optional Database Libraries
     MariaDB / MySQL client library
@@ -614,7 +626,19 @@ Object → Collections → Thread / ThreadPool
 
 ---
 
-# Valgrind
+# 메모리와 스레드 검사 / Sanitizers and Valgrind
+
+```bash
+make ci
+```
+
+ASan, TSan, Valgrind로 핵심 예제를 차례로 실행합니다. 하나라도 검출되면 실패로 끝납니다.
+macOS에서는 Valgrind 단계를 건너뜁니다.
+
+Runs the core examples under ASan, TSan and Valgrind, and fails if anything is detected.
+The Valgrind stage is skipped on macOS.
+
+예제 하나만 검사하려면 / To check a single example:
 
 ```bash
 valgrind \
@@ -624,11 +648,9 @@ valgrind \
     ./examples/arc_toos_type_server
 ```
 
-```text
-All heap blocks were freed
-0 bytes leaked
-ERROR SUMMARY: 0
-```
+`libcore.supp`은 OpenSSL이 종료할 때까지 갖고 있는 메모리만 제외합니다.
+
+`libcore.supp` only hides memory that OpenSSL keeps until exit.
 
 ---
 
@@ -658,11 +680,11 @@ High-performance event-driven server runtime in pure C.
 EventLoop / ThreadPool / Socket / HTTP / WebSocket
 RDB / SNMP / ARC-style ownership
 
-Linux epoll / macOS kqueue
+Linux epoll, io_uring / macOS kqueue
 
 Valgrind clean. MIT licensed.
 ```
 
 > **Java-like API / Python-like usability / C-level performance / explicit ownership safety.**
 
-**libcore v1.8.1**
+**libcore v1.8.3**

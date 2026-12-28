@@ -26,7 +26,7 @@ TemplateEngine  (src/board_template_engine.c)
 HttpResponse → 브라우저
 ```
 
-libcore는 PHP·Node.js 같은 런타임 없이 **순수 C99**로 HTTP 서버부터 라우터, 템플릿 엔진, DB 연동까지 구현한 네이티브 백엔드 프레임워크입니다.
+libcore는 PHP·Node.js 같은 런타임 없이 **C(C99 + GNU 확장)** 로 HTTP 서버부터 라우터, 템플릿 엔진, DB 연동까지 구현한 네이티브 백엔드 프레임워크입니다.
 
 ---
 
@@ -324,7 +324,7 @@ http://127.0.0.1:8888/board/list
 
 | 항목 | 내용 |
 |------|------|
-| 언어 | C99 |
+| 언어 | C99 + GNU 확장 |
 | 네트워크 | 직접 구현 (kqueue/epoll) |
 | HTTP | 직접 파싱 |
 | 라우터 | libcore Router |

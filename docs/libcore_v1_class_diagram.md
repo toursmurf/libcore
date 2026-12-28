@@ -1,6 +1,6 @@
 # libcore v1.0 "Iron Fortress" — Class Diagram
 
-**Toos IT Holdings** | 44 Modules | Valgrind 0 bytes | ARC-based OOP in C99
+**Toos IT Holdings** | 44 Modules | Valgrind 0 bytes | ARC-based OOP in C99 with GNU extensions
 **작성: 도과장 (B1 아키텍처 논리 연산소) | 실제 소스 기반**
 
 ---

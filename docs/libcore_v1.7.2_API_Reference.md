@@ -1170,7 +1170,7 @@ depth≥2 : 차단      (3단 이상 금지)
 
 ## 30. TemplateEngine (v1.7.2 신규)
 
-순수 C99 구현 서버사이드 렌더링(SSR) 엔진. JavaScript 런타임 없이 HTML 생성.
+C99와 GNU 확장으로 구현한 서버사이드 렌더링(SSR) 엔진. JavaScript 런타임 없이 HTML 생성.
 
 ### 30.1 API
 
@@ -1295,7 +1295,7 @@ max_upload_size = 10485760   ; 10MB (초과 시 HTTP 413)
 
 | 항목 | 내용 |
 |------|------|
-| 언어 | C99 |
+| 언어 | C99 + GNU 확장 |
 | 네트워크 | 직접 구현 (kqueue/epoll/io_uring) |
 | HTTP | 직접 파싱 |
 | 라우터 | libcore Router (2-Pass params 엔진) |
