@@ -6,6 +6,7 @@
 #include <sys/un.h>
 #include <errno.h>
 #include <fcntl.h> /*  [패치] fcntl 추가 */
+#include <stddef.h>
 
 // [1] 시그니처 수정: Object* 로 고정 (경고 해결)
 static void UnixSocket_finalize(Object* obj) {
@@ -86,21 +87,18 @@ static UnixSocket* UnixSocket_accept_impl(UnixSocket* self, char* path) {
 
     if (path) {
         //  [수정 2]: 클라이언트가 bind를 안 해서 이름이 없는 경우(unnamed) 방어
-        if (addr_len > sizeof(sa_family_t)) {
-            size_t len = strlen(addr.sun_path);
-
-            if (len >= sizeof(path))
-              len = sizeof(path) - 1;
-
-            memcpy(path, addr.sun_path, len);
-            path[len] = '\0';
-        } else {
-            path[0] = '\0'; // 이름 없는 클라이언트
-        }
-        path[sizeof(addr.sun_path) - 1] = '\0'; // 안전망
+        /* 상대의 이름에는 끝에 '\0'이 없을 수 있다. 커널이 알려 준 길이와 버퍼 크기 안에서만 센다 */
+        size_t off = offsetof(struct sockaddr_un, sun_path);
+        size_t max = addr_len > off ? addr_len - off : 0;
+        if (max > sizeof(addr.sun_path) - 1) max = sizeof(addr.sun_path) - 1;
+        size_t len = strnlen(addr.sun_path, max);
+        memcpy(path, addr.sun_path, len);
+        path[len] = '\0';
     }
 
-    return new_UnixSocket_from_fd(c_fd);
+    UnixSocket* client = new_UnixSocket_from_fd(c_fd);
+    if (!client) close(c_fd);
+    return client;
 }
 // ----------------------------------------------------------------------------
 // [팩토리 메서드]
