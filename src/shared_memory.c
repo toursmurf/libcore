@@ -17,6 +17,13 @@ static void* get_data_area(SharedMemory* self) {
     return (uint8_t*)self->addr + sizeof(ShmHeader);
 }
 
+/* 길이는 다른 프로세스도 바꿀 수 있는 값이다. 한 번만 읽고 매핑 안으로 제한한다.
+ * 읽고 쓰는 쪽 모두 원자적으로 다룬다. 내용까지 맞추려면 lock이 필요하다 */
+static size_t stored_len(SharedMemory* self) {
+    size_t len = __atomic_load_n(&get_header(self)->data_len, __ATOMIC_RELAXED);
+    return len > self->size ? self->size : len;
+}
+
 static void SharedMemory_lock(SharedMemory* self) {
     if (!self || !self->sem) {
         return;
@@ -43,7 +50,7 @@ static bool SharedMemory_write(SharedMemory* self, const void* data, size_t len)
     void* area = get_data_area(self);
 
     memcpy(area, data, len);
-    hdr->data_len = len;
+    __atomic_store_n(&hdr->data_len, len, __ATOMIC_RELAXED);
     hdr->write_cnt++;
 
     return true;
@@ -54,10 +61,9 @@ static size_t SharedMemory_read(SharedMemory* self, void* buf, size_t buf_len) {
         return 0;
     }
 
-    ShmHeader* hdr  = get_header(self);
     void* area = get_data_area(self);
 
-    size_t copy_len = hdr->data_len;
+    size_t copy_len = stored_len(self);
 
     if (copy_len == 0) {
         return 0;
@@ -76,7 +82,7 @@ static void SharedMemory_clear(SharedMemory* self) {
     }
 
     ShmHeader* hdr = get_header(self);
-    hdr->data_len  = 0;
+    __atomic_store_n(&hdr->data_len, 0, __ATOMIC_RELAXED);
     hdr->write_cnt = 0;
 
     memset(get_data_area(self), 0, self->size);
@@ -86,7 +92,7 @@ static size_t SharedMemory_dataLen(SharedMemory* self) {
     if (!self || !self->addr) {
         return 0;
     }
-    return get_header(self)->data_len;
+    return stored_len(self);
 }
 
 static uint32_t SharedMemory_getWriteCnt(SharedMemory* self) {
@@ -128,6 +134,10 @@ static const Class _shmClass = {
 
 SharedMemory* new_SharedMemory(const char* name, size_t size, bool create) {
     if (!name || size == 0) {
+        return NULL;
+    }
+    if (size > (size_t)PTRDIFF_MAX - sizeof(ShmHeader)) {
+        errno = EINVAL;
         return NULL;
     }
 

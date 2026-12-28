@@ -24,6 +24,7 @@ struct SharedMemory {
     sem_t* sem;
     bool     is_owner;
 
+    /* write, read, clear, getWriteCnt는 lock과 unlock 사이에서 부른다. 스스로 락을 잡지 않는다 */
     bool     (*write)      (SharedMemory* self, const void* data, size_t len);
     size_t   (*read)       (SharedMemory* self, void* buf, size_t buf_len);
     void     (*lock)       (SharedMemory* self);
