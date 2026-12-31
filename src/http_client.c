@@ -805,6 +805,80 @@ static bool emit_default_header_cb(const char* key, Object* value, void* ctx) {
     return !ec->sb->oom;
 }
 
+typedef struct {
+    StrBuf sb;
+    size_t count;
+    bool json;
+    bool failed;
+} BodyEncodeCtx;
+
+static bool encode_body_entry_cb(const char* key, Object* value, void* ctx) {
+    BodyEncodeCtx* bc = (BodyEncodeCtx*)ctx;
+    String* v = (String*)value;
+    if (!key || !v || !v->c_str(v)) return true;
+
+    char* ek = bc->json ? json_escape(key) : url_encode(key);
+    char* ev = bc->json ? json_escape(v->c_str(v)) : url_encode(v->c_str(v));
+    if (!ek || !ev) {
+        free(ek);
+        free(ev);
+        bc->failed = true;
+        return false;
+    }
+
+    if (bc->count > 0) {
+        sb_append_n(&bc->sb, bc->json ? "," : "&", 1);
+    }
+    if (bc->json) {
+        sb_append_n(&bc->sb, "\"", 1);
+        sb_append(&bc->sb, ek);
+        sb_append_n(&bc->sb, "\":\"", 3);
+        sb_append(&bc->sb, ev);
+        sb_append_n(&bc->sb, "\"", 1);
+    } else {
+        sb_append(&bc->sb, ek);
+        sb_append_n(&bc->sb, "=", 1);
+        sb_append(&bc->sb, ev);
+    }
+
+    free(ek);
+    free(ev);
+    bc->count++;
+    if (bc->sb.oom) {
+        bc->failed = true;
+        return false;
+    }
+    return true;
+}
+
+static bool encode_map_body(HashMap* data, bool json, char** out_buf, size_t* out_len) {
+    *out_buf = NULL;
+    *out_len = 0;
+    if (!data) return true;
+    if (!json && data->getSize(data) == 0) return true;
+
+    BodyEncodeCtx bc;
+    sb_init(&bc.sb);
+    bc.count = 0;
+    bc.json = json;
+    bc.failed = false;
+
+    if (json) {
+        sb_append_n(&bc.sb, "{", 1);
+    }
+    data->iterate(data, encode_body_entry_cb, &bc);
+    if (json && !bc.failed) {
+        sb_append_n(&bc.sb, "}", 1);
+    }
+    if (bc.failed || bc.sb.oom) {
+        sb_free(&bc.sb);
+        return false;
+    }
+    *out_buf = bc.sb.data;
+    *out_len = bc.sb.len;
+    return true;
+}
+
 /* =========================================================
  *  [V1.5] 통합 오케스트레이터 엔진
  * ========================================================= */
@@ -851,14 +925,15 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         char local_ct_buf[128] = {0};
 
         if (cur_payload == PAYLOAD_FORM) {
-            body_buf = build_form_body(req->data, &body_len);
+            if (!encode_map_body(req->data, false, &body_buf, &body_len)) goto fail;
             content_type = "application/x-www-form-urlencoded";
-            owned_buf = true;
+            owned_buf = (body_buf != NULL);
         } else if (cur_payload == PAYLOAD_JSON) {
-            body_buf = build_json_body(req->data, &body_len);
+            if (!encode_map_body(req->data, true, &body_buf, &body_len)) goto fail;
             content_type = "application/json";
-            owned_buf = true;
+            owned_buf = (body_buf != NULL);
         } else if (cur_payload == PAYLOAD_RAW) {
+            if (req->raw_body_len > 0 && !req->raw_body) goto fail;
             body_buf = (char*)req->raw_body;
             body_len = req->raw_body_len;
             content_type = req->raw_content_type;
@@ -871,6 +946,12 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
             snprintf(local_ct_buf, sizeof(local_ct_buf), "multipart/form-data; boundary=%s", boundary);
             content_type = local_ct_buf;
             owned_buf = false;
+        } else if (cur_payload != PAYLOAD_NONE) {
+            goto fail;
+        }
+
+        if (cur_payload != PAYLOAD_MULTIPART && body_len > 0 && !body_buf) {
+            goto fail;
         }
 
         sb_init(&head_buf);
@@ -920,11 +1001,10 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         bool expect_100 = (cur_payload == PAYLOAD_MULTIPART && self->options.expect_100_continue);
         if (expect_100) sb_append(&head_buf, "Expect: 100-continue\r\n");
 
-        if (body_len > 0 && content_type) {
-            sb_appendf(&head_buf, "Content-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", content_type, body_len);
-        } else {
-            sb_append(&head_buf, "Content-Length: 0\r\nConnection: close\r\n\r\n");
+        if (content_type) {
+            sb_appendf(&head_buf, "Content-Type: %s\r\n", content_type);
         }
+        sb_appendf(&head_buf, "Content-Length: %zu\r\nConnection: close\r\n\r\n", body_len);
 
         if (head_buf.oom) goto fail;
 
