@@ -767,13 +767,42 @@ static bool resolve_redirect_url(const ParsedHttpUrl* base, const char* loc,
     return *out_url != NULL;
 }
 
+typedef struct {
+    StrBuf* sb;
+    bool keep_credentials;
+} DefaultHeaderEmitCtx;
+
+static bool is_credential_header(const char* key) {
+    if (!key) return false;
+    return strcasecmp(key, "Authorization") == 0 ||
+           strcasecmp(key, "Proxy-Authorization") == 0 ||
+           strcasecmp(key, "Cookie") == 0;
+}
+
+static bool can_keep_credentials(const char* prev_scheme, const char* prev_host,
+                                 int prev_port, const ParsedHttpUrl* next) {
+    if (!prev_scheme || !prev_host || !next || !next->host) return false;
+    if (strcasecmp(prev_host, next->host) != 0) return false;
+    if (strcasecmp(prev_scheme, next->scheme) == 0 && prev_port == next->port) {
+        return true;
+    }
+    if (strcasecmp(prev_scheme, "http") == 0 && prev_port == 80 &&
+        strcasecmp(next->scheme, "https") == 0 && next->port == 443) {
+        return true;
+    }
+    return false;
+}
+
 static bool emit_default_header_cb(const char* key, Object* value, void* ctx) {
-    StrBuf* sb = (StrBuf*)ctx;
+    DefaultHeaderEmitCtx* ec = (DefaultHeaderEmitCtx*)ctx;
     String* v = (String*)value;
     if (key && v && v->c_str(v)) {
-        sb_appendf(sb, "%s: %s\r\n", key, v->c_str(v));
+        if (!ec->keep_credentials && is_credential_header(key)) {
+            return true;
+        }
+        sb_appendf(ec->sb, "%s: %s\r\n", key, v->c_str(v));
     }
-    return !sb->oom;
+    return !ec->sb->oom;
 }
 
 /* =========================================================
@@ -792,6 +821,10 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
     HttpClientResponse* res = NULL;
 
     ParsedHttpUrl cur = {0};
+    bool keep_credentials = true;
+    char prev_scheme[8] = {0};
+    char* prev_host = NULL;
+    int prev_port = 0;
     HttpTransport* transport = NULL;
     char* body_buf = NULL;
     bool owned_buf = false;
@@ -802,6 +835,14 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         bool url_oom = false;
         if (!parse_http_url(current_url, &cur, &url_oom)) {
             goto fail;
+        }
+        if (prev_host) {
+            if (keep_credentials &&
+                !can_keep_credentials(prev_scheme, prev_host, prev_port, &cur)) {
+                keep_credentials = false;
+            }
+            free(prev_host);
+            prev_host = NULL;
         }
 
         size_t body_len = 0;
@@ -841,7 +882,11 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         }
 
         if (self->default_headers) {
-            self->default_headers->iterate(self->default_headers, emit_default_header_cb, &head_buf);
+            DefaultHeaderEmitCtx hctx = {
+                .sb = &head_buf,
+                .keep_credentials = keep_credentials
+            };
+            self->default_headers->iterate(self->default_headers, emit_default_header_cb, &hctx);
         }
 
         if (self->cookie_jar && self->cookie_jar->getSize(self->cookie_jar) > 0) {
@@ -975,6 +1020,13 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
                     }
                     cur_payload = PAYLOAD_NONE;
                 }
+                if (keep_credentials) {
+                    snprintf(prev_scheme, sizeof(prev_scheme), "%s", cur.scheme);
+                    prev_port = cur.port;
+                    free(prev_host);
+                    prev_host = cur.host;
+                    cur.host = NULL;
+                }
                 free(current_url);
                 current_url = next_url;
                 free_parsed_url(&cur);
@@ -990,6 +1042,7 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         break;
     }
 
+    free(prev_host);
     free(current_url);
     return res;
 
@@ -998,6 +1051,7 @@ fail:
     if (owned_buf && body_buf) free(body_buf);
     if (transport) HttpTransport_close(transport);
     free_parsed_url(&cur);
+    free(prev_host);
     free(current_url);
     if (res) RELEASE((Object*)res);
     return NULL;

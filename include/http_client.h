@@ -87,6 +87,10 @@ struct HttpClient {
     HttpClientResponse* (*POST_RAW)(HttpClient* self, const char* url, const void* body, size_t body_len, const char* content_type);
     HttpClientResponse* (*POST_MULTIPART)(HttpClient* self, const char* url, HashMap* data, HashMap* files);
 
+    /* 리다이렉트로 출처(스킴·호스트·포트)가 바뀌면 setHeader·setBearerToken으로 설정한
+     * Authorization, Proxy-Authorization, Cookie 헤더는 전송에서 제외한다
+     * (단, 같은 호스트의 http:80 → https:443 이동은 유지하며 default_headers 원본은 바꾸지 않는다).
+     * X-API-Key 등 사용자 정의 비밀 헤더는 이름으로 구분할 수 없어 그대로 전송된다. */
     void (*setHeader)(HttpClient* self, const char* key, const char* value);
     void (*setBearerToken)(HttpClient* self, const char* token);
 };
