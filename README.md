@@ -75,9 +75,9 @@ into a reusable C server runtime.
 │   │                 │      │ SslSocket               │   │
 │   └────────┬────────┘      └─────────────────────────┘   │
 │            │                                             │
-│            ├────────────► Timer / Scheduler               │
+│            ├────────────► Timer / Scheduler              │
 │            │                                             │
-│            └────────────► WebSocket / HTTP                │
+│            └────────────► WebSocket / HTTP               │
 │                                                          │
 │   ┌─────────────────┐      ┌─────────────────────────┐   │
 │   │ ThreadPool      │      │ ARC-style Ownership     │   │
@@ -92,8 +92,8 @@ into a reusable C server runtime.
 │   │ PathValidator / StringBuilder / TextEncoder      │   │
 │   └──────────────────────────────────────────────────┘   │
 │                                                          │
-│   Collections / String / JSON / Logger / Crypto / SNMP  │
-│   MySQL / PostgreSQL / SQLite                           │
+│   Collections / String / JSON / Logger / Crypto / SNMP   │
+│   MySQL / PostgreSQL / SQLite                            │
 │                                                          │
 └──────────────────────────────────────────────────────────┘
 ```
@@ -543,18 +543,19 @@ using libcore CoreSNMP / ASN.1 components.
 |---|---|---|
 | Rocky Linux 8.10 / 9.x (64-bit) | epoll (io_uring with liburing) | ✅ Tested |
 | macOS Apple Silicon | kqueue | ✅ Tested |
+| Ubuntu 24.04 (x86_64) | epoll (io_uring with liburing) | ✅ Tested |
 | Windows | IOCP | 🔜 Planned |
 
 현재 별도 검증되지 않은 환경:
 
 ```text
-Ubuntu / Debian / macOS Intel / Other Linux distributions
+Other Ubuntu versions / Debian / macOS Intel / Other Linux distributions
 ```
 
-> v1.8.3은 Rocky Linux 9.8 (aarch64)과 macOS 27 (Apple Silicon)에서 `make ci`로 확인했습니다.
+> v1.8.3은 Rocky Linux 9.8 (aarch64), Ubuntu 24.04 (x86_64), macOS 27 (Apple Silicon)에서 `make ci`로 확인했습니다.
 > Rocky Linux 8.10은 이전 버전에서 확인했습니다.
 >
-> v1.8.3 was checked with `make ci` on Rocky Linux 9.8 (aarch64) and macOS 27 (Apple Silicon).
+> v1.8.3 was checked with `make ci` on Rocky Linux 9.8 (aarch64), Ubuntu 24.04 (x86_64), and macOS 27 (Apple Silicon).
 > Rocky Linux 8.10 was tested with earlier versions. Other environments may work,
 > but have not been independently verified.
 
