@@ -1,5 +1,6 @@
 #define _GNU_SOURCE 
 #include "socket_base.h"
+#include "socket_internal.h"
 #include "tcp_socket.h"
 #include "udp_socket.h"
 #include "unix_socket.h"
@@ -11,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <poll.h>
 
 static const Class _Socket_Class = {
     .name     = "Socket",
@@ -137,6 +139,33 @@ void Socket_init_base(Socket* self, int fd, SocketProtocol protocol) {
         int flags = fcntl(fd, F_GETFL, 0);
         if (flags != -1) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
+}
+
+// ----------------------------------------------------------------------------
+// [내부] 동기 소켓 전환
+// ----------------------------------------------------------------------------
+int Socket_wait_connected(int fd) {
+    /* poll은 음수 fd를 무시하므로 그대로 두면 끝나지 않는다 */
+    if (fd < 0) { errno = EBADF; return -1; }
+
+    struct pollfd p = { .fd = fd, .events = POLLOUT };
+    int r;
+    do {
+        r = poll(&p, 1, -1);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) return -1;
+
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0) return -1;
+    if (err != 0) { errno = err; return -1; }
+    return 0;
+}
+
+int Socket_set_blocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags == -1) return -1;
+    return fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == -1 ? -1 : 0;
 }
 
 // ----------------------------------------------------------------------------
@@ -495,23 +524,35 @@ Socket* createUnixClient(const char* path, Exception** out_err) {
 // ============================================================================
 
 /**
- * @brief 소켓의 논블로킹(O_NONBLOCK) 족쇄를 풀어 동기(Blocking) 모드로 전환하는 내부 유틸
+ * @brief 소켓을 동기(Blocking) 모드로 바꿔 돌려주는 내부 유틸
+ *
+ * 접속 완료와 모드 전환이 모두 성공해야 소켓을 돌려준다.
+ * 실패하면 소켓을 해제하고 out_err를 채운 뒤 NULL을 돌려준다.
  */
-static void Socket_strip_nonblock(Socket* sock) {
-    if (!sock || sock->fd < 0) return;
-    int flags = fcntl(sock->fd, F_GETFL, 0);
-    if (flags != -1) {
-        fcntl(sock->fd, F_SETFL, flags & ~O_NONBLOCK); //  논블로킹 플래그 제거!
+static Socket* to_sync(Socket* sock, bool connecting, Exception** out_err) {
+    if (!sock) return NULL;
+
+    int code = ERR_SOCK_CREATE;
+    const char* msg = "Failed to switch socket to blocking mode";
+    if (connecting && Socket_wait_connected(sock->fd) != 0) {
+        code = ERR_SOCK_CONNECT;
+        msg = "Failed to connect TCP Client";
+    } else if (Socket_set_blocking(sock->fd) == 0) {
+        return sock;
     }
+
+    int err = errno;
+    RELEASE((Object*)sock);
+    if (out_err) *out_err = throw_Exception(code, err, msg);
+    errno = err;
+    return NULL;
 }
 
 /**
  * @brief 동기(Blocking) 서버 소켓 생성 마스터 팩토리
  */
 Socket* createSyncServer(const char* url, Exception** out_err) {
-    Socket* sock = createServer(url, out_err);
-    if (sock) Socket_strip_nonblock(sock); // 생성 성공 시 동기 모드로 변환
-    return sock;
+    return to_sync(createServer(url, out_err), false, out_err);
 }
 
 /**
@@ -519,24 +560,20 @@ Socket* createSyncServer(const char* url, Exception** out_err) {
  */
 Socket* createSyncClient(const char* url, Exception** out_err) {
     Socket* sock = createClient(url, out_err);
-    if (sock) Socket_strip_nonblock(sock);
-    return sock;
+    /* UDP와 Unix 소켓은 기다릴 접속이 없다 */
+    return to_sync(sock, sock && sock->protocol == SOCKET_TCP, out_err);
 }
 
 /**
  * @brief 동기(Blocking) Unix 도메인 소켓 서버 팩토리
  */
 Socket* createSyncUnixServer(const char* path, Exception** out_err) {
-    Socket* sock = createUnixServer(path, out_err);
-    if (sock) Socket_strip_nonblock(sock);
-    return sock;
+    return to_sync(createUnixServer(path, out_err), false, out_err);
 }
 
 /**
  * @brief 동기(Blocking) Unix 도메인 소켓 클라이언트 팩토리
  */
 Socket* createSyncUnixClient(const char* path, Exception** out_err) {
-    Socket* sock = createUnixClient(path, out_err);
-    if (sock) Socket_strip_nonblock(sock);
-    return sock;
+    return to_sync(createUnixClient(path, out_err), false, out_err);
 }

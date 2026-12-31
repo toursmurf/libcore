@@ -1,10 +1,10 @@
 #define _GNU_SOURCE
 #include "http_transport.h"
+#include "socket_internal.h"
 #include "ssl_client.h"
 #include "tcp_socket.h"
 #include <stdlib.h>
 #include <string.h>
-#include <fcntl.h>
 #include <errno.h>
 #include <unistd.h>
 
@@ -43,12 +43,21 @@ HttpTransport* HttpTransport_connect(const char* url) {
     }
 
     if (!sock) {
+        int err = errno;
         RELEASE((Object*)url_info);
+        errno = err;
         return NULL;
     }
 
-    int flags = fcntl(sock->fd, F_GETFL, 0);
-    if (flags != -1) fcntl(sock->fd, F_SETFL, flags & ~O_NONBLOCK);
+    /* new_TcpClient는 접속을 시작만 한다. 끝나기 전에 보내면 macOS에서는 바로 실패한다.
+     * new_SslClient는 접속을 마친 소켓을 돌려주므로 바로 통과한다. */
+    if (Socket_wait_connected(sock->fd) != 0 || Socket_set_blocking(sock->fd) != 0) {
+        int err = errno;
+        RELEASE((Object*)sock);
+        RELEASE((Object*)url_info);
+        errno = err;
+        return NULL;
+    }
 
     HttpTransport* transport = (HttpTransport*)calloc(1, sizeof(HttpTransport));
     if (transport) {
