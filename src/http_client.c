@@ -471,6 +471,154 @@ static bool parse_http_url(const char* raw_url, ParsedHttpUrl* out, bool* out_oo
                                   raw_query, raw_query_len, qmark != NULL, out_oom);
 }
 
+typedef struct {
+    const char* target;
+    const char* found;
+} HeaderLookupCtx;
+
+static bool find_header_ci_cb(const char* key, Object* value, void* ctx) {
+    HeaderLookupCtx* h = (HeaderLookupCtx*)ctx;
+    if (key && strcasecmp(key, h->target) == 0) {
+        String* s = (String*)value;
+        h->found = s ? s->c_str(s) : NULL;
+        return false;
+    }
+    return true;
+}
+
+static const char* find_header_ci(HashMap* headers, const char* target_key) {
+    if (!headers || !target_key) return NULL;
+    HeaderLookupCtx ctx = { .target = target_key, .found = NULL };
+    headers->iterate(headers, find_header_ci_cb, &ctx);
+    return ctx.found;
+}
+
+static bool has_uri_scheme(const char* s, size_t len, size_t* colon_pos) {
+    if (len == 0 || !isalpha((unsigned char)s[0])) return false;
+    for (size_t i = 1; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == ':') {
+            *colon_pos = i;
+            return true;
+        }
+        if (!(isalnum(ch) || ch == '+' || ch == '-' || ch == '.')) {
+            return false;
+        }
+    }
+    return false;
+}
+
+static char* format_full_url(const ParsedHttpUrl* u, bool* out_oom) {
+    StrBuf sb;
+    sb_init(&sb);
+    sb_appendf(&sb, "%s://%s:%d%s", u->scheme, u->host, u->port, u->target);
+    if (sb.oom) {
+        sb_free(&sb);
+        if (out_oom) *out_oom = true;
+        return NULL;
+    }
+    return sb.data;
+}
+
+/* 따라갈 수 있는 Location이면 새 주소를 만들어 true를 돌려준다.
+ * 빈 값, '#'만 있는 값, http/https가 아닌 스킴은 false(*out_oom == false)로 따라가지 않는다. */
+static bool resolve_redirect_url(const ParsedHttpUrl* base, const char* loc,
+                                 char** out_url, bool* out_oom) {
+    *out_url = NULL;
+    if (out_oom) *out_oom = false;
+    if (!base || !loc) return false;
+
+    const char* hash = strchr(loc, '#');
+    size_t loc_len = hash ? (size_t)(hash - loc) : strlen(loc);
+    if (loc_len == 0) return false;
+
+    size_t colon_pos = 0;
+    if (has_uri_scheme(loc, loc_len, &colon_pos)) {
+        bool is_http = (colon_pos == 4 && strncasecmp(loc, "http", 4) == 0);
+        bool is_https = (colon_pos == 5 && strncasecmp(loc, "https", 5) == 0);
+        if ((!is_http && !is_https) || loc_len < colon_pos + 3 ||
+            memcmp(loc + colon_pos, "://", 3) != 0) {
+            return false;
+        }
+        ParsedHttpUrl next = {0};
+        if (!parse_http_url(loc, &next, out_oom)) return false;
+        *out_url = format_full_url(&next, out_oom);
+        free_parsed_url(&next);
+        return *out_url != NULL;
+    }
+
+    if (loc_len >= 2 && loc[0] == '/' && loc[1] == '/') {
+        StrBuf tmp;
+        sb_init(&tmp);
+        sb_append(&tmp, base->scheme);
+        sb_append_n(&tmp, ":", 1);
+        sb_append_n(&tmp, loc, loc_len);
+        if (tmp.oom) {
+            sb_free(&tmp);
+            if (out_oom) *out_oom = true;
+            return false;
+        }
+        ParsedHttpUrl next = {0};
+        bool ok = parse_http_url(tmp.data, &next, out_oom);
+        sb_free(&tmp);
+        if (!ok) return false;
+        *out_url = format_full_url(&next, out_oom);
+        free_parsed_url(&next);
+        return *out_url != NULL;
+    }
+
+    ParsedHttpUrl next = {0};
+    if (loc[0] == '?') {
+        if (!build_parsed_url_parts(&next, base->scheme,
+                                    base->host, strlen(base->host), base->port,
+                                    base->path, strlen(base->path),
+                                    loc + 1, loc_len - 1, true, out_oom)) {
+            return false;
+        }
+        *out_url = format_full_url(&next, out_oom);
+        free_parsed_url(&next);
+        return *out_url != NULL;
+    }
+
+    const char* qmark = (const char*)memchr(loc, '?', loc_len);
+    size_t ref_path_len = qmark ? (size_t)(qmark - loc) : loc_len;
+    const char* ref_query = qmark ? (qmark + 1) : NULL;
+    size_t ref_query_len = qmark ? (loc_len - ref_path_len - 1) : 0;
+
+    if (loc[0] == '/') {
+        if (!build_parsed_url_parts(&next, base->scheme,
+                                    base->host, strlen(base->host), base->port,
+                                    loc, ref_path_len,
+                                    ref_query, ref_query_len, qmark != NULL, out_oom)) {
+            return false;
+        }
+    } else {
+        const char* base_path = (base->path && base->path[0] == '/') ? base->path : "/";
+        const char* last_slash = strrchr(base_path, '/');
+        size_t dir_len = last_slash ? (size_t)(last_slash - base_path) + 1 : 1;
+
+        StrBuf merged;
+        sb_init(&merged);
+        sb_append_n(&merged, base_path, dir_len);
+        sb_append_n(&merged, loc, ref_path_len);
+        if (merged.oom) {
+            sb_free(&merged);
+            if (out_oom) *out_oom = true;
+            return false;
+        }
+        bool ok = build_parsed_url_parts(&next, base->scheme,
+                                         base->host, strlen(base->host), base->port,
+                                         merged.data, merged.len,
+                                         ref_query, ref_query_len, qmark != NULL, out_oom);
+        sb_free(&merged);
+        if (!ok) return false;
+    }
+
+    *out_url = format_full_url(&next, out_oom);
+    free_parsed_url(&next);
+    return *out_url != NULL;
+}
+
 static bool emit_default_header_cb(const char* key, Object* value, void* ctx) {
     StrBuf* sb = (StrBuf*)ctx;
     String* v = (String*)value;
@@ -489,6 +637,8 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
     char* current_url = strdup(req->url);
     if (!current_url) return NULL;
 
+    const char* cur_method = req->method;
+    PayloadType cur_payload = req->payload_type;
     int redirect_count = 0;
     int max_redirects = (self->options.max_redirects > 0) ? self->options.max_redirects : 0;
     HttpClientResponse* res = NULL;
@@ -511,20 +661,20 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         char boundary[64] = {0};
         char local_ct_buf[128] = {0};
 
-        if (req->payload_type == PAYLOAD_FORM) {
+        if (cur_payload == PAYLOAD_FORM) {
             body_buf = build_form_body(req->data, &body_len);
             content_type = "application/x-www-form-urlencoded";
             owned_buf = true;
-        } else if (req->payload_type == PAYLOAD_JSON) {
+        } else if (cur_payload == PAYLOAD_JSON) {
             body_buf = build_json_body(req->data, &body_len);
             content_type = "application/json";
             owned_buf = true;
-        } else if (req->payload_type == PAYLOAD_RAW) {
+        } else if (cur_payload == PAYLOAD_RAW) {
             body_buf = (char*)req->raw_body;
             body_len = req->raw_body_len;
             content_type = req->raw_content_type;
             owned_buf = false;
-        } else if (req->payload_type == PAYLOAD_MULTIPART) {
+        } else if (cur_payload == PAYLOAD_MULTIPART) {
             generate_multipart_boundary(boundary, sizeof(boundary));
             ssize_t clen = MultipartWriter_calculate_length(req->data, req->files, boundary);
             if (clen < 0) goto fail;
@@ -536,7 +686,7 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
 
         sb_init(&head_buf);
         sb_appendf(&head_buf, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: WebCore-Client/1.5\r\nAccept: */*\r\n",
-                   req->method, cur.target, cur.host);
+                   cur_method, cur.target, cur.host);
 
         if (self->options.enable_compression) {
             sb_append(&head_buf, "Accept-Encoding: gzip, deflate\r\n");
@@ -574,7 +724,7 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
             sb_free(&ck_buf);
         }
 
-        bool expect_100 = (req->payload_type == PAYLOAD_MULTIPART && self->options.expect_100_continue);
+        bool expect_100 = (cur_payload == PAYLOAD_MULTIPART && self->options.expect_100_continue);
         if (expect_100) sb_append(&head_buf, "Expect: 100-continue\r\n");
 
         if (body_len > 0 && content_type) {
@@ -617,7 +767,7 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
                     if (!recv_expect_header_block(transport, status_line, sizeof(status_line))) goto fail;
 
                     if (parsed_status == 100 && !request_body_sent) {
-                        if (req->payload_type == PAYLOAD_MULTIPART) {
+                        if (cur_payload == PAYLOAD_MULTIPART) {
                             if (MultipartWriter_stream_send(req->data, req->files, boundary, transport) < 0) goto fail;
                         } else if (body_len > 0 && body_buf) {
                             if (HttpTransport_send(transport, body_buf, body_len) < 0) goto fail;
@@ -627,16 +777,16 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
                     continue;
                 }
 
-                res = HttpResponseParser_parse_with_options(transport, status_line, req->method);
+                res = HttpResponseParser_parse_with_options(transport, status_line, cur_method);
                 break;
             }
         } else {
-            if (req->payload_type == PAYLOAD_MULTIPART) {
+            if (cur_payload == PAYLOAD_MULTIPART) {
                 if (MultipartWriter_stream_send(req->data, req->files, boundary, transport) < 0) goto fail;
             } else if (body_len > 0 && body_buf) {
                 if (HttpTransport_send(transport, body_buf, body_len) < 0) goto fail;
             }
-            res = HttpResponseParser_parse_with_options(transport, NULL, req->method);
+            res = HttpResponseParser_parse_with_options(transport, NULL, cur_method);
         }
 
         if (owned_buf && body_buf) {
@@ -663,24 +813,20 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         }
 
         if (self->options.follow_redirects && redirect_count < max_redirects &&
-           (res->status_code == 301 || res->status_code == 302 || res->status_code == 307 || res->status_code == 308)) {
-            const char* loc = hashmap_get_str(res->headers, "Location");
-            if (loc) {
-                StrBuf next_sb;
-                sb_init(&next_sb);
-                if (loc[0] == '/') {
-                    sb_appendf(&next_sb, "%s://%s:%d%s", cur.scheme, cur.host, cur.port, loc);
-                } else if (strncmp(loc, "http", 4) == 0) {
-                    sb_append(&next_sb, loc);
-                } else {
-                    sb_appendf(&next_sb, "%s://%s:%d/%s", cur.scheme, cur.host, cur.port, loc);
-                }
-                if (next_sb.oom) {
-                    sb_free(&next_sb);
-                    goto fail;
+           (res->status_code == 301 || res->status_code == 302 || res->status_code == 303 ||
+            res->status_code == 307 || res->status_code == 308)) {
+            const char* loc = find_header_ci(res->headers, "Location");
+            char* next_url = NULL;
+            bool loc_oom = false;
+            if (loc && resolve_redirect_url(&cur, loc, &next_url, &loc_oom)) {
+                if (res->status_code == 303) {
+                    if (strcasecmp(cur_method, "HEAD") != 0) {
+                        cur_method = "GET";
+                    }
+                    cur_payload = PAYLOAD_NONE;
                 }
                 free(current_url);
-                current_url = next_sb.data;
+                current_url = next_url;
                 free_parsed_url(&cur);
 
                 RELEASE((Object*)res);
@@ -688,6 +834,7 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
                 redirect_count++;
                 continue;
             }
+            if (loc_oom) goto fail;
         }
         free_parsed_url(&cur);
         break;
