@@ -71,6 +71,9 @@ struct HttpClient {
     HashMap* default_headers;
     ArrayList* cookie_jar;
 
+    /* 요청을 보내고 [OWNED] 응답 객체를 돌려준다. 호출자가 RELEASE를 한 번 한다.
+     * NULL은 응답을 받지 못했다는 뜻이다. 리다이렉트를 끝까지 따라가지 못하면
+     * 3xx 응답이 돌아올 수 있으므로 성공 여부는 status_code로 판단한다. */
     HttpClientResponse* (*execute)(HttpClient* self, HttpClientRequest* req);
 
     HttpClientResponse* (*GET)   (HttpClient* self, const char* url, HashMap* query_params);

@@ -214,11 +214,16 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
     current_url[sizeof(current_url) - 1] = '\0';
 
     int redirect_count = 0;
+    int max_redirects = (self->options.max_redirects > 0) ? self->options.max_redirects : 0;
     HttpClientResponse* res = NULL;
 
-    while (redirect_count <= self->options.max_redirects) {
+    for (;;) {
         HttpTransport* transport = HttpTransport_connect(current_url);
         if (!transport) return NULL;
+        if (!transport->host || !transport->path) {
+            HttpTransport_close(transport);
+            return NULL;
+        }
 
         char* body_buf = NULL;
         size_t body_len = 0;
@@ -444,7 +449,7 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
             }
         }
 
-        if (self->options.follow_redirects &&
+        if (self->options.follow_redirects && redirect_count < max_redirects &&
            (res->status_code == 301 || res->status_code == 302 || res->status_code == 307 || res->status_code == 308)) {
             const char* loc = hashmap_get_str(res->headers, "Location");
             if (loc) {
@@ -461,6 +466,7 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
                 current_url[sizeof(current_url) - 1] = '\0';
 
                 RELEASE((Object*)res);
+                res = NULL;
                 redirect_count++;
                 continue;
             }
