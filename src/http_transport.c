@@ -67,14 +67,21 @@ HttpTransport* HttpTransport_connect(const char* url) {
     return transport;
 }
 
+/* recv/send가 0이나 -1을 돌려줄 때 errno를 바꾸지 않는 경우가 있다(EOF, 이미 닫힌 소켓).
+ * 그래서 호출하기 전에 errno를 0으로 두고, 다시 시도할지는 반환값으로 먼저 판단한다. */
+static bool should_retry(ssize_t n) {
+    return n == SOCKET_WOULD_BLOCK || (n == -1 && errno == EINTR);
+}
+
 ssize_t HttpTransport_send(HttpTransport* self, const void* buf, size_t len) {
     if (!self || !self->sock || !buf || len == 0) return 0;
     size_t total_sent = 0;
     const char* ptr = (const char*)buf;
     while (total_sent < len) {
+        errno = 0;
         ssize_t n = self->sock->send(self->sock, ptr + total_sent, len - total_sent, NULL, 0);
         if (n <= 0) {
-            if (n == SOCKET_WOULD_BLOCK || errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (should_retry(n)) {
                 usleep(1000);
                 continue;
             }
@@ -88,9 +95,10 @@ ssize_t HttpTransport_send(HttpTransport* self, const void* buf, size_t len) {
 ssize_t HttpTransport_recv(HttpTransport* self, void* buf, size_t len) {
     if (!self || !self->sock || !buf || len == 0) return -1;
     while (1) {
+        errno = 0;
         ssize_t n = self->sock->recv(self->sock, buf, len, NULL, NULL);
         if (n <= 0) {
-            if (n == SOCKET_WOULD_BLOCK || errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (should_retry(n)) {
                 usleep(1000);
                 continue;
             }
@@ -105,9 +113,10 @@ int HttpTransport_getc(HttpTransport* self) {
     if (self->read_pos >= self->read_end) {
         self->read_pos = 0;
         while (1) {
+            errno = 0;
             self->read_end = self->sock->recv(self->sock, self->read_buf, sizeof(self->read_buf), NULL, NULL);
             if (self->read_end <= 0) {
-                if (self->read_end == SOCKET_WOULD_BLOCK || errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (should_retry(self->read_end)) {
                     usleep(1000);
                     continue;
                 }
