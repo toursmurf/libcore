@@ -103,7 +103,7 @@ CI_TESTS	= $(CORE_TESTS) $(HEAVY_TESTS)
 
 # 외부 사이트에 접속하는 시험의 기능 실패만 판정에서 뺀다 (시험이름:종료코드).
 # 다른 종료 코드와 검사기(ASan/UBSan/TSan/Valgrind) 보고는 여기서도 FAIL이다.
-NET_EXPECT	= arc_http_client_test:255
+NET_EXPECT	= arc_http_client_test:77
 
 # ==========================================
 # [3] 공통 CFLAGS 및 LIBS
