@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "ssl_server.h"
+#include "socket_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -28,8 +29,9 @@ static void init_legacy_ssl(void) {
 
 SslSocket* new_SslServer(const char* host, int port,
                          const char* cert, const char* key) {
-    if (!host || port <= 0 || port > 65535) return NULL;
+    if (port <= 0 || port > 65535) return NULL;
     if (!cert || !key) return NULL;
+    if (!host) host = "127.0.0.1";
 
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
     init_legacy_ssl();
@@ -77,12 +79,13 @@ SslSocket* new_SslServer(const char* host, int port,
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port   = htons((uint16_t)port);
-    if (host) inet_pton(AF_INET, host, &addr.sin_addr);
-    else addr.sin_addr.s_addr = INADDR_ANY;
-
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 ||
+    if (Socket_resolve_ipv4(host, &addr.sin_addr) != 0 ||
+        bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 ||
         listen(fd, 1024) != 0) {
-        SSL_CTX_free(ctx); close(fd); return NULL;
+        int err = errno;
+        SSL_CTX_free(ctx); close(fd);
+        errno = err;
+        return NULL;
     }
 
     /* [C] SslSocket 객체 할당 */
@@ -98,9 +101,7 @@ SslSocket* new_SslServer(const char* host, int port,
     self->ssl = NULL;    /* accept 시점에 생성 */
 
     /* ✅ snprintf를 사용하여 호스트명 안전하게 복사 */
-    if (host) {
-        snprintf(self->host, sizeof(self->host), "%s", host);
-    }
+    snprintf(self->host, sizeof(self->host), "%s", host);
 
     return self;
 }

@@ -1,7 +1,9 @@
 #define _GNU_SOURCE 
 #include "udp_socket.h"
+#include "socket_internal.h"
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <unistd.h> 
 #include <arpa/inet.h>
 #include <fcntl.h> /*  [패치] fcntl 추가 */
@@ -25,8 +27,8 @@ static int UdpSocket_bind_impl(Socket* s, const char* host, int port) {
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    if (host) inet_pton(AF_INET, host, &addr.sin_addr);
-    else addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (!host) addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    else if (Socket_resolve_ipv4(host, &addr.sin_addr) != 0) return -1;
 
     int opt = 1;
     setsockopt(s->fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -64,7 +66,9 @@ UdpSocket* new_UdpServer(const char* host, int port) {
     UdpSocket* self = new_UdpSocket_from_fd(fd);
     if (!self) { close(fd); return NULL; }
     if (self->base.bind(&self->base, host, port) != 0) {
+        int err = errno;
         RELEASE(self);
+        errno = err;
         return NULL;
     }
     return self;

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE 
 #include "tcp_socket.h"
+#include "socket_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -31,8 +32,8 @@ static int TcpSocket_bind_impl(Socket* s, const char* ip, int port) {
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    if (ip) inet_pton(AF_INET, ip, &addr.sin_addr);
-    else addr.sin_addr.s_addr = INADDR_ANY;
+    if (!ip) addr.sin_addr.s_addr = INADDR_ANY;
+    else if (Socket_resolve_ipv4(ip, &addr.sin_addr) != 0) return -1;
 
     int opt = 1;
     setsockopt(s->fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -49,7 +50,7 @@ static int TcpSocket_connect_impl(Socket* s, const char* ip, int port) {
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    inet_pton(AF_INET, ip, &addr.sin_addr);
+    if (Socket_resolve_ipv4(ip, &addr.sin_addr) != 0) return -1;
 
     int res = connect(s->fd, (struct sockaddr*)&addr, sizeof(addr));
 
@@ -79,7 +80,9 @@ static TcpSocket* TcpSocket_accept_impl(TcpSocket* self, char* ip, int* port) {
     if (ip) inet_ntop(AF_INET, &addr.sin_addr, ip, INET_ADDRSTRLEN);
     if (port) *port = ntohs(addr.sin_port);
 
-    return new_TcpSocket_from_fd(c_fd);
+    TcpSocket* client = new_TcpSocket_from_fd(c_fd);
+    if (!client) close(c_fd);
+    return client;
 }
 
 // ----------------------------------------------------------------------------
@@ -128,7 +131,9 @@ TcpSocket* new_TcpServer(const char* ip, int port) {
 
     if (self->base.bind(&self->base, ip, port) != 0 ||
         self->base.listen(&self->base, TCP_BACKLOG) != 0) {
+        int err = errno;
         RELEASE(self);
+        errno = err;
         return NULL;
     }
     return self;
@@ -154,7 +159,9 @@ TcpSocket* new_TcpClient(const char* ip, int port) {
     if (ip) {
         int ret = self->base.connect(&self->base, ip, port);
         if (ret < 0 && ret != SOCKET_WOULD_BLOCK) {
+            int err = errno;
             RELEASE(self);
+            errno = err;
             return NULL;
         }
     }

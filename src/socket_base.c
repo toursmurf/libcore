@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <poll.h>
+#include <netdb.h>
+#include <strings.h>
+#include <arpa/inet.h>
 
 static const Class _Socket_Class = {
     .name     = "Socket",
@@ -166,6 +169,33 @@ int Socket_set_blocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags == -1) return -1;
     return fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == -1 ? -1 : 0;
+}
+
+// ----------------------------------------------------------------------------
+// [내부] 주소 변환
+// ----------------------------------------------------------------------------
+int Socket_resolve_ipv4(const char* host, struct in_addr* out) {
+    if (!host || !*host || !out) { errno = EINVAL; return -1; }
+    if (inet_pton(AF_INET, host, out) == 1) return 0;
+    if (strcasecmp(host, "localhost") == 0) {
+        out->s_addr = htonl(INADDR_LOOPBACK);
+        return 0;
+    }
+
+    struct addrinfo hints = {0};
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
+        errno = EADDRNOTAVAIL;
+        return -1;
+    }
+    struct sockaddr_in addr;
+    memcpy(&addr, res->ai_addr, sizeof(addr));
+    *out = addr.sin_addr;
+    freeaddrinfo(res);
+    return 0;
 }
 
 // ----------------------------------------------------------------------------
