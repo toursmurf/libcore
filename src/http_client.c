@@ -12,6 +12,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <ctype.h>
+#include <arpa/inet.h>
 
 /* [2B-2B V4] Expect-100 클라이언트 헤더 소비 루프 리소스 상한 */
 #define HTTP_EXPECT_MAX_HEADER_COUNT ((size_t)100)
@@ -94,6 +95,15 @@ static void HttpCookie_finalize(Object* obj) {
 }
 static const Class _HttpCookie_Class = { .name = "HttpCookie", .size = sizeof(HttpCookie), .finalize = HttpCookie_finalize };
 
+static char* trim_cookie_part(char* s) {
+    while (isspace((unsigned char)*s)) s++;
+    size_t n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1])) {
+        s[--n] = '\0';
+    }
+    return s;
+}
+
 HttpCookie* new_HttpCookie(const char* raw_str) {
     if (!raw_str) return NULL;
     HttpCookie* cookie = (HttpCookie*)calloc(1, sizeof(HttpCookie));
@@ -103,37 +113,75 @@ HttpCookie* new_HttpCookie(const char* raw_str) {
     char* copy = strdup(raw_str);
     if (!copy) { RELEASE((Object*)cookie); return NULL; }
 
-    char* saveptr;
-    char* token = strtok_r(copy, ";", &saveptr);
+    char* p = copy;
     int is_first = 1;
 
-    while (token) {
-        while (isspace((unsigned char)*token)) token++;
-        char* eq = strchr(token, '=');
+    for (;;) {
+        char* semi = strchr(p, ';');
+        if (semi) *semi = '\0';
 
+        char* eq = strchr(p, '=');
         if (is_first) {
-            if (eq) {
-                *eq = '\0';
-                cookie->name = strdup(token);
-                cookie->value = strdup(eq + 1);
-            }
             is_first = 0;
+            if (!eq) {
+                free(copy);
+                RELEASE((Object*)cookie);
+                return NULL;
+            }
+            *eq = '\0';
+            char* name = trim_cookie_part(p);
+            char* val = trim_cookie_part(eq + 1);
+            if (name[0] == '\0') {
+                free(copy);
+                RELEASE((Object*)cookie);
+                return NULL;
+            }
+            cookie->name = strdup(name);
+            cookie->value = strdup(val);
+            if (!cookie->name || !cookie->value) {
+                free(copy);
+                RELEASE((Object*)cookie);
+                return NULL;
+            }
+        } else if (eq) {
+            *eq = '\0';
+            char* k = trim_cookie_part(p);
+            char* v = trim_cookie_part(eq + 1);
+            if (strcasecmp(k, "Path") == 0) {
+                free(cookie->path);
+                cookie->path = strdup(v);
+                if (!cookie->path) {
+                    free(copy);
+                    RELEASE((Object*)cookie);
+                    return NULL;
+                }
+            } else if (strcasecmp(k, "Domain") == 0) {
+                free(cookie->domain);
+                cookie->domain = strdup(v);
+                if (!cookie->domain) {
+                    free(copy);
+                    RELEASE((Object*)cookie);
+                    return NULL;
+                }
+            } else if (strcasecmp(k, "Secure") == 0) {
+                cookie->secure = true;
+            } else if (strcasecmp(k, "HttpOnly") == 0) {
+                cookie->http_only = true;
+            }
         } else {
-            if (eq) {
-                *eq = '\0';
-                char* k = token; char* v = eq + 1;
-                while (isspace((unsigned char)*v)) v++;
-                if (strcasecmp(k, "Path") == 0) cookie->path = strdup(v);
-                else if (strcasecmp(k, "Domain") == 0) cookie->domain = strdup(v);
-            } else {
-                if (strcasecmp(token, "Secure") == 0) cookie->secure = true;
-                else if (strcasecmp(token, "HttpOnly") == 0) cookie->http_only = true;
+            char* k = trim_cookie_part(p);
+            if (strcasecmp(k, "Secure") == 0) {
+                cookie->secure = true;
+            } else if (strcasecmp(k, "HttpOnly") == 0) {
+                cookie->http_only = true;
             }
         }
-        token = strtok_r(NULL, ";", &saveptr);
+
+        if (!semi) break;
+        p = semi + 1;
     }
+
     free(copy);
-    if (!cookie->name) { RELEASE((Object*)cookie); return NULL; }
     return cookie;
 }
 
@@ -178,30 +226,130 @@ static void impl_setBearerToken(HttpClient* self, const char* token) {
 /* =========================================================
  *  [V1.5] 지능형 쿠키 정책
  * ========================================================= */
+static bool is_ip_host(const char* host) {
+    if (!host || host[0] == '\0') return false;
+    struct in_addr ip4;
+    if (inet_pton(AF_INET, host, &ip4) == 1) return true;
+    struct in6_addr ip6;
+    if (inet_pton(AF_INET6, host, &ip6) == 1) return true;
+    size_t len = strlen(host);
+    if (len > 2 && host[0] == '[' && host[len - 1] == ']') {
+        char buf[INET6_ADDRSTRLEN];
+        if (len - 2 < sizeof(buf)) {
+            memcpy(buf, host + 1, len - 2);
+            buf[len - 2] = '\0';
+            if (inet_pton(AF_INET6, buf, &ip6) == 1) return true;
+        }
+    }
+    return false;
+}
+
+static bool bind_cookie_domain(HttpCookie* cookie, const char* host) {
+    if (!cookie || !host || host[0] == '\0') return false;
+
+    if (!cookie->domain) {
+        cookie->domain = strdup(host);
+        return cookie->domain != NULL;
+    }
+
+    const char* d = cookie->domain;
+    if (d[0] == '.') d++;
+    if (d[0] == '\0') {
+        free(cookie->domain);
+        cookie->domain = strdup(host);
+        return cookie->domain != NULL;
+    }
+
+    size_t d_len = strlen(d);
+    if (d[0] == '.' || d[d_len - 1] == '.' || strstr(d, "..") != NULL) {
+        return false;
+    }
+
+    if (is_ip_host(host) || strchr(d, '.') == NULL) {
+        if (strcasecmp(d, host) != 0) return false;
+        char* exact = strdup(host);
+        if (!exact) return false;
+        free(cookie->domain);
+        cookie->domain = exact;
+        return true;
+    }
+
+    size_t h_len = strlen(host);
+    bool match = false;
+    if (h_len == d_len) {
+        match = (strcasecmp(host, d) == 0);
+    } else if (h_len > d_len && host[h_len - d_len - 1] == '.') {
+        match = (strcasecmp(host + h_len - d_len, d) == 0);
+    }
+    if (!match) return false;
+
+    char* sub = (char*)malloc(d_len + 2);
+    if (!sub) return false;
+    sub[0] = '.';
+    memcpy(sub + 1, d, d_len + 1);
+    free(cookie->domain);
+    cookie->domain = sub;
+    return true;
+}
+
+static const char* effective_cookie_path(const char* path) {
+    return (path && path[0] == '/') ? path : "/";
+}
+
+static bool same_cookie_key(const HttpCookie* existing, const HttpCookie* incoming) {
+    if (!existing || !incoming || !existing->name || !incoming->name) return false;
+    if (strcmp(existing->name, incoming->name) != 0) return false;
+    if (strcmp(effective_cookie_path(existing->path), effective_cookie_path(incoming->path)) != 0) {
+        return false;
+    }
+    if (!existing->domain) return true;
+    if (!incoming->domain) return false;
+    const char* d1 = (existing->domain[0] == '.') ? existing->domain + 1 : existing->domain;
+    const char* d2 = (incoming->domain[0] == '.') ? incoming->domain + 1 : incoming->domain;
+    return strcasecmp(d1, d2) == 0;
+}
+
 static void update_cookie_jar(ArrayList* jar, HttpCookie* new_c) {
     if (!jar || !new_c) return;
     for (int i = 0; i < jar->getSize(jar); i++) {
         HttpCookie* c = (HttpCookie*)jar->get(jar, i);
-        if (strcmp(c->name, new_c->name) == 0 &&
-            ((!c->domain && !new_c->domain) || (c->domain && new_c->domain && strcasecmp(c->domain, new_c->domain) == 0)) &&
-            ((!c->path && !new_c->path) || (c->path && new_c->path && strcmp(c->path, new_c->path) == 0))) {
+        if (same_cookie_key(c, new_c)) {
             jar->remove(jar, i);
-            break;
+            i--;
         }
     }
     jar->add(jar, (Object*)new_c);
 }
 
-static bool cookie_matches(HttpCookie* c, const char* host, const char* path) {
+static bool cookie_matches(const HttpCookie* c, const char* scheme, const char* host, const char* path) {
+    if (!c || !host || !path) return false;
+    if (c->secure && (!scheme || strcasecmp(scheme, "https") != 0)) return false;
+
     if (c->domain) {
-        size_t h_len = strlen(host), d_len = strlen(c->domain);
-        if (strcasecmp(c->domain, host) != 0) {
-            if (c->domain[0] != '.' || h_len <= d_len || strcasecmp(host + h_len - d_len, c->domain) != 0) return false;
+        if (c->domain[0] == '.') {
+            const char* dom = c->domain + 1;
+            size_t h_len = strlen(host);
+            size_t d_len = strlen(dom);
+            if (d_len == 0) return false;
+            if (strcasecmp(host, dom) != 0) {
+                if (is_ip_host(host) || h_len <= d_len ||
+                    host[h_len - d_len - 1] != '.' ||
+                    strcasecmp(host + h_len - d_len, dom) != 0) {
+                    return false;
+                }
+            }
+        } else {
+            if (strcasecmp(host, c->domain) != 0) return false;
         }
     }
-    if (c->path) {
+
+    if (c->path && c->path[0] == '/') {
         size_t p_len = strlen(c->path);
         if (strncmp(path, c->path, p_len) != 0) return false;
+        if (c->path[p_len - 1] != '/') {
+            char next = path[p_len];
+            if (next != '\0' && next != '/' && next != '?') return false;
+        }
     }
     return true;
 }
@@ -703,7 +851,7 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
             sb_append(&ck_buf, "Cookie: ");
             for (int i = 0; i < self->cookie_jar->getSize(self->cookie_jar); i++) {
                 HttpCookie* c = (HttpCookie*)self->cookie_jar->get(self->cookie_jar, i);
-                if (c && c->name && c->value && cookie_matches(c, cur.host, cur.path)) {
+                if (c && c->name && c->value && cookie_matches(c, cur.scheme, cur.host, cur.path)) {
                     if (sent_cookies > 0) sb_append(&ck_buf, "; ");
                     sb_appendf(&ck_buf, "%s=%s", c->name, c->value);
                     sent_cookies++;
@@ -806,7 +954,9 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
                 if (!ck_str || !ck_str->c_str(ck_str)) continue;
                 HttpCookie* cookie = new_HttpCookie(ck_str->c_str(ck_str));
                 if (cookie) {
-                    update_cookie_jar(self->cookie_jar, cookie);
+                    if (bind_cookie_domain(cookie, cur.host)) {
+                        update_cookie_jar(self->cookie_jar, cookie);
+                    }
                     RELEASE((Object*)cookie);
                 }
             }

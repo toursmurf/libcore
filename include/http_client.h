@@ -19,6 +19,10 @@ typedef struct HttpMultipartFile {
 
 HttpMultipartFile* new_HttpMultipartFile(const char* filename, const char* content_type, const void* data, size_t size);
 
+/* 쿠키의 전송 범위(domain):
+ *   "host"  - 그 호스트에만 보낸다 (Domain 속성 없이 서버에서 받은 쿠키 포함; 전에는 NULL이었음).
+ *   ".host" - 그 도메인과 모든 하위 도메인에 보낸다.
+ *   NULL    - 프로그램이 직접 넣은 쿠키로 모든 호스트에 보낸다. */
 typedef struct HttpCookie {
     Object base;
     char* name;
