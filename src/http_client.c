@@ -7,7 +7,10 @@
 #include "string_obj.h"
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <stdint.h>
 #include <ctype.h>
 
 /* [2B-2B V4] Expect-100 클라이언트 헤더 소비 루프 리소스 상한 */
@@ -204,33 +207,309 @@ static bool cookie_matches(HttpCookie* c, const char* host, const char* path) {
 }
 
 /* =========================================================
+ *  동적 문자열 버퍼 및 요청 주소 해석
+ * ========================================================= */
+typedef struct {
+    char* data;
+    size_t len;
+    size_t cap;
+    bool oom;
+} StrBuf;
+
+static void sb_init(StrBuf* sb) {
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+    sb->oom = false;
+}
+
+static void sb_free(StrBuf* sb) {
+    free(sb->data);
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+}
+
+static bool sb_reserve(StrBuf* sb, size_t extra) {
+    if (sb->oom) return false;
+    if (extra > SIZE_MAX - sb->len - 1) {
+        sb->oom = true;
+        return false;
+    }
+    size_t need = sb->len + extra + 1;
+    if (need <= sb->cap) return true;
+    size_t ncap = sb->cap ? sb->cap : 256;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2) {
+            ncap = need;
+            break;
+        }
+        ncap *= 2;
+    }
+    char* p = (char*)realloc(sb->data, ncap);
+    if (!p) {
+        sb->oom = true;
+        return false;
+    }
+    sb->data = p;
+    sb->cap = ncap;
+    return true;
+}
+
+static void sb_append_n(StrBuf* sb, const char* s, size_t n) {
+    if (!s || sb->oom) return;
+    if (!sb_reserve(sb, n)) return;
+    if (n > 0) memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+static void sb_append(StrBuf* sb, const char* s) {
+    if (!s) return;
+    sb_append_n(sb, s, strlen(s));
+}
+
+static void sb_appendf(StrBuf* sb, const char* fmt_str, ...) {
+    if (sb->oom) return;
+    va_list ap, ap2;
+    va_start(ap, fmt_str);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt_str, ap);
+    va_end(ap);
+    if (n < 0 || !sb_reserve(sb, (size_t)n)) {
+        va_end(ap2);
+        sb->oom = true;
+        return;
+    }
+    vsnprintf(sb->data + sb->len, (size_t)n + 1, fmt_str, ap2);
+    va_end(ap2);
+    sb->len += (size_t)n;
+}
+
+/* 경로의 "."과 ".."만 정리하고 끝 '/'와 겹친 '/'는 그대로 둔다 (RFC 3986 5.2.4). */
+static char* clean_request_path(const char* path, size_t path_len) {
+    if (path_len == 0) return strdup("/");
+    if (path_len > SIZE_MAX - 2) return NULL;
+
+    char* out = (char*)malloc(path_len + 2);
+    if (!out) return NULL;
+
+    size_t i = 0;
+    size_t olen = 0;
+    while (i < path_len) {
+        size_t rem = path_len - i;
+        if (rem >= 3 && memcmp(path + i, "../", 3) == 0) {
+            i += 3;
+        } else if (rem >= 2 && memcmp(path + i, "./", 2) == 0) {
+            i += 2;
+        } else if (rem >= 3 && memcmp(path + i, "/./", 3) == 0) {
+            i += 2;
+        } else if (rem == 2 && memcmp(path + i, "/.", 2) == 0) {
+            out[olen++] = '/';
+            break;
+        } else if ((rem >= 4 && memcmp(path + i, "/../", 4) == 0) ||
+                   (rem == 3 && memcmp(path + i, "/..", 3) == 0)) {
+            while (olen > 0 && out[olen - 1] != '/') olen--;
+            if (olen > 0) olen--;
+            if (rem >= 4) {
+                i += 3;
+            } else {
+                out[olen++] = '/';
+                break;
+            }
+        } else if ((rem == 1 && path[i] == '.') ||
+                   (rem == 2 && memcmp(path + i, "..", 2) == 0)) {
+            break;
+        } else {
+            size_t start = i;
+            if (path[i] == '/') i++;
+            while (i < path_len && path[i] != '/') i++;
+            memcpy(out + olen, path + start, i - start);
+            olen += (i - start);
+        }
+    }
+
+    if (olen == 0) {
+        out[olen++] = '/';
+    } else if (out[0] != '/') {
+        memmove(out + 1, out, olen);
+        out[0] = '/';
+        olen++;
+    }
+    out[olen] = '\0';
+    return out;
+}
+
+typedef struct {
+    char scheme[8];
+    char* host;
+    int port;
+    char* path;
+    char* query;
+    char* target;
+    char* connect_url;
+} ParsedHttpUrl;
+
+static void free_parsed_url(ParsedHttpUrl* u) {
+    if (!u) return;
+    free(u->host);
+    free(u->path);
+    free(u->query);
+    free(u->target);
+    free(u->connect_url);
+    memset(u, 0, sizeof(*u));
+}
+
+static bool build_parsed_url_parts(ParsedHttpUrl* out, const char* scheme,
+                                   const char* host, size_t host_len, int port,
+                                   const char* raw_path, size_t raw_path_len,
+                                   const char* raw_query, size_t raw_query_len,
+                                   bool has_query, bool* out_oom) {
+    memset(out, 0, sizeof(*out));
+    if (out_oom) *out_oom = false;
+    snprintf(out->scheme, sizeof(out->scheme), "%s", scheme);
+    out->port = port;
+
+    out->host = (char*)malloc(host_len + 1);
+    if (!out->host) goto oom;
+    memcpy(out->host, host, host_len);
+    out->host[host_len] = '\0';
+
+    out->path = clean_request_path(raw_path, raw_path_len);
+    if (!out->path) goto oom;
+
+    if (has_query) {
+        out->query = (char*)malloc(raw_query_len + 1);
+        if (!out->query) goto oom;
+        if (raw_query_len > 0) memcpy(out->query, raw_query, raw_query_len);
+        out->query[raw_query_len] = '\0';
+    }
+
+    {
+        StrBuf tb;
+        sb_init(&tb);
+        sb_append(&tb, out->path);
+        if (has_query) {
+            sb_append_n(&tb, "?", 1);
+            sb_append_n(&tb, out->query, raw_query_len);
+        }
+        if (tb.oom) {
+            sb_free(&tb);
+            goto oom;
+        }
+        out->target = tb.data;
+    }
+
+    {
+        StrBuf cb;
+        sb_init(&cb);
+        sb_appendf(&cb, "%s://%s:%d/", out->scheme, out->host, out->port);
+        if (cb.oom) {
+            sb_free(&cb);
+            goto oom;
+        }
+        out->connect_url = cb.data;
+    }
+    return true;
+
+oom:
+    if (out_oom) *out_oom = true;
+    free_parsed_url(out);
+    return false;
+}
+
+static bool parse_http_url(const char* raw_url, ParsedHttpUrl* out, bool* out_oom) {
+    memset(out, 0, sizeof(*out));
+    if (out_oom) *out_oom = false;
+    if (!raw_url) return false;
+
+    const char* hash = strchr(raw_url, '#');
+    size_t eff_len = hash ? (size_t)(hash - raw_url) : strlen(raw_url);
+    const char* end = raw_url + eff_len;
+
+    const char* scheme = NULL;
+    int default_port = 80;
+    const char* rest = NULL;
+
+    if (eff_len >= 7 && strncasecmp(raw_url, "http://", 7) == 0) {
+        scheme = "http";
+        default_port = 80;
+        rest = raw_url + 7;
+    } else if (eff_len >= 8 && strncasecmp(raw_url, "https://", 8) == 0) {
+        scheme = "https";
+        default_port = 443;
+        rest = raw_url + 8;
+    } else {
+        return false;
+    }
+
+    const char* auth_end = rest;
+    while (auth_end < end && *auth_end != '/' && *auth_end != '?') auth_end++;
+
+    const char* colon = (const char*)memchr(rest, ':', (size_t)(auth_end - rest));
+    size_t host_len = 0;
+    int port = default_port;
+    if (colon) {
+        host_len = (size_t)(colon - rest);
+        const char* pstr = colon + 1;
+        if (!parse_port_strict_n(pstr, (size_t)(auth_end - pstr), &port)) {
+            return false;
+        }
+    } else {
+        host_len = (size_t)(auth_end - rest);
+    }
+    if (host_len == 0) return false;
+
+    const char* qmark = (const char*)memchr(auth_end, '?', (size_t)(end - auth_end));
+    const char* raw_path = auth_end;
+    size_t raw_path_len = qmark ? (size_t)(qmark - auth_end) : (size_t)(end - auth_end);
+    const char* raw_query = qmark ? (qmark + 1) : NULL;
+    size_t raw_query_len = qmark ? (size_t)(end - (qmark + 1)) : 0;
+
+    return build_parsed_url_parts(out, scheme, rest, host_len, port,
+                                  raw_path, raw_path_len,
+                                  raw_query, raw_query_len, qmark != NULL, out_oom);
+}
+
+static bool emit_default_header_cb(const char* key, Object* value, void* ctx) {
+    StrBuf* sb = (StrBuf*)ctx;
+    String* v = (String*)value;
+    if (key && v && v->c_str(v)) {
+        sb_appendf(sb, "%s: %s\r\n", key, v->c_str(v));
+    }
+    return !sb->oom;
+}
+
+/* =========================================================
  *  [V1.5] 통합 오케스트레이터 엔진
  * ========================================================= */
 static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req) {
-    if (!self || !req || !req->url) return NULL;
+    if (!self || !req || !req->url || !req->method) return NULL;
 
-    char current_url[2048];
-    strncpy(current_url, req->url, sizeof(current_url) - 1);
-    current_url[sizeof(current_url) - 1] = '\0';
+    char* current_url = strdup(req->url);
+    if (!current_url) return NULL;
 
     int redirect_count = 0;
     int max_redirects = (self->options.max_redirects > 0) ? self->options.max_redirects : 0;
     HttpClientResponse* res = NULL;
 
+    ParsedHttpUrl cur = {0};
+    HttpTransport* transport = NULL;
+    char* body_buf = NULL;
+    bool owned_buf = false;
+    StrBuf head_buf;
+    sb_init(&head_buf);
+
     for (;;) {
-        HttpTransport* transport = HttpTransport_connect(current_url);
-        if (!transport) return NULL;
-        if (!transport->host || !transport->path) {
-            HttpTransport_close(transport);
-            return NULL;
+        bool url_oom = false;
+        if (!parse_http_url(current_url, &cur, &url_oom)) {
+            goto fail;
         }
 
-        char* body_buf = NULL;
         size_t body_len = 0;
         const char* content_type = NULL;
         char boundary[64] = {0};
-
-        bool owned_buf = false;
+        char local_ct_buf[128] = {0};
 
         if (req->payload_type == PAYLOAD_FORM) {
             body_buf = build_form_body(req->data, &body_len);
@@ -248,90 +527,75 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         } else if (req->payload_type == PAYLOAD_MULTIPART) {
             generate_multipart_boundary(boundary, sizeof(boundary));
             ssize_t clen = MultipartWriter_calculate_length(req->data, req->files, boundary);
-            if (clen < 0) { HttpTransport_close(transport); return NULL; }
+            if (clen < 0) goto fail;
             body_len = (size_t)clen;
+            snprintf(local_ct_buf, sizeof(local_ct_buf), "multipart/form-data; boundary=%s", boundary);
+            content_type = local_ct_buf;
             owned_buf = false;
         }
 
-        char local_ct_buf[128] = {0};
-        if (req->payload_type == PAYLOAD_MULTIPART) {
-            snprintf(local_ct_buf, sizeof(local_ct_buf), "multipart/form-data; boundary=%s", boundary);
-            content_type = local_ct_buf;
-        }
-
-        char path_copy[1024];
-        strncpy(path_copy, transport->path, sizeof(path_copy)-1);
-        path_copy[sizeof(path_copy)-1] = '\0';
-        normalize_path(path_copy);
-        String* head_sb = new_String("");
-        if (!head_sb) {
-            HttpTransport_close(transport);
-            if (owned_buf && body_buf) free(body_buf);
-            return NULL;
-        }
-
-        char tmp[8192];
-        snprintf(tmp, sizeof(tmp), "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: WebCore-Client/1.5\r\nAccept: */*\r\n",
-                 req->method, path_copy, transport->host);
-        head_sb->append(head_sb, tmp);
+        sb_init(&head_buf);
+        sb_appendf(&head_buf, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: WebCore-Client/1.5\r\nAccept: */*\r\n",
+                   req->method, cur.target, cur.host);
 
         if (self->options.enable_compression) {
-            head_sb->append(head_sb, "Accept-Encoding: gzip, deflate\r\n");
+            sb_append(&head_buf, "Accept-Encoding: gzip, deflate\r\n");
         }
 
         if (self->default_headers) {
-            ArrayList* keys = self->default_headers->keys(self->default_headers);
-            if (keys) {
-                for (int i = 0; i < keys->getSize(keys); i++) {
-                    String* k = (String*)keys->get(keys, i);
-                    String* v = (String*)self->default_headers->get(self->default_headers, k->c_str(k));
-                    if (k && v) {
-                        snprintf(tmp, sizeof(tmp), "%s: %s\r\n", k->c_str(k), v->c_str(v));
-                        head_sb->append(head_sb, tmp);
-                    }
-                }
-                RELEASE((Object*)keys);
-            }
+            self->default_headers->iterate(self->default_headers, emit_default_header_cb, &head_buf);
         }
 
         if (self->cookie_jar && self->cookie_jar->getSize(self->cookie_jar) > 0) {
             int sent_cookies = 0;
-            String* cookie_str = new_String("Cookie: ");
-            if (cookie_str) {
-                for (int i = 0; i < self->cookie_jar->getSize(self->cookie_jar); i++) {
-                    HttpCookie* c = (HttpCookie*)self->cookie_jar->get(self->cookie_jar, i);
-                    if (c && c->name && c->value && cookie_matches(c, transport->host, path_copy)) {
-                        if (sent_cookies > 0) cookie_str->append(cookie_str, "; ");
-                        snprintf(tmp, sizeof(tmp), "%s=%s", c->name, c->value);
-                        cookie_str->append(cookie_str, tmp);
-                        sent_cookies++;
-                    }
+            StrBuf ck_buf;
+            sb_init(&ck_buf);
+            sb_append(&ck_buf, "Cookie: ");
+            for (int i = 0; i < self->cookie_jar->getSize(self->cookie_jar); i++) {
+                HttpCookie* c = (HttpCookie*)self->cookie_jar->get(self->cookie_jar, i);
+                if (c && c->name && c->value && cookie_matches(c, cur.host, cur.path)) {
+                    if (sent_cookies > 0) sb_append(&ck_buf, "; ");
+                    sb_appendf(&ck_buf, "%s=%s", c->name, c->value);
+                    sent_cookies++;
                 }
-                if (sent_cookies > 0) {
-                    cookie_str->append(cookie_str, "\r\n");
-                    head_sb->append(head_sb, cookie_str->c_str(cookie_str));
-                }
-                RELEASE((Object*)cookie_str);
             }
+            if (ck_buf.oom) {
+                sb_free(&ck_buf);
+                goto fail;
+            }
+            if (sent_cookies > 0) {
+                sb_append(&ck_buf, "\r\n");
+                if (ck_buf.oom) {
+                    sb_free(&ck_buf);
+                    goto fail;
+                }
+                sb_append_n(&head_buf, ck_buf.data, ck_buf.len);
+            }
+            sb_free(&ck_buf);
         }
 
         bool expect_100 = (req->payload_type == PAYLOAD_MULTIPART && self->options.expect_100_continue);
-        if (expect_100) head_sb->append(head_sb, "Expect: 100-continue\r\n");
+        if (expect_100) sb_append(&head_buf, "Expect: 100-continue\r\n");
 
         if (body_len > 0 && content_type) {
-            snprintf(tmp, sizeof(tmp), "Content-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", content_type, body_len);
+            sb_appendf(&head_buf, "Content-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", content_type, body_len);
         } else {
-            snprintf(tmp, sizeof(tmp), "Content-Length: 0\r\nConnection: close\r\n\r\n");
+            sb_append(&head_buf, "Content-Length: 0\r\nConnection: close\r\n\r\n");
         }
-        head_sb->append(head_sb, tmp);
 
-        if (HttpTransport_send(transport, head_sb->c_str(head_sb), head_sb->length_f(head_sb)) < 0) {
-            RELEASE((Object*)head_sb);
-            HttpTransport_close(transport);
-            if (owned_buf && body_buf) free(body_buf);
-            return NULL;
+        if (head_buf.oom) goto fail;
+
+        transport = HttpTransport_connect(cur.connect_url);
+        if (!transport) goto fail;
+        if (!transport->host || !transport->path ||
+            transport->port != cur.port || strcasecmp(transport->host, cur.host) != 0) {
+            goto fail;
         }
-        RELEASE((Object*)head_sb);
+
+        if (HttpTransport_send(transport, head_buf.data, head_buf.len) < 0) {
+            goto fail;
+        }
+        sb_free(&head_buf);
 
         if (expect_100) {
             char status_line[4096];
@@ -341,85 +605,36 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
             /* [2B-2B V4] 파서로 넘기지 않고 Final Status까지 완벽히 클라이언트가 통제하는 상태 루프 */
             for (;;) {
                 int ret1 = HttpTransport_recv_line(transport, status_line, sizeof(status_line));
-
-                /* [HTTP-2B-2D] 임시 보수 가드 제거 -> recv_line 캘리 계약에 위임 */
-                if (ret1 <= 0) {
-                    HttpTransport_close(transport);
-                    if (owned_buf && body_buf) free(body_buf);
-                    return NULL;
-                }
+                if (ret1 <= 0) goto fail;
 
                 int parsed_status = 0;
-                if (sscanf(status_line, "HTTP/1.%*d %d", &parsed_status) != 1) {
-                    HttpTransport_close(transport);
-                    if (owned_buf && body_buf) free(body_buf);
-                    return NULL;
-                }
-
-                if (parsed_status < 100 || parsed_status > 999) {
-                    HttpTransport_close(transport);
-                    if (owned_buf && body_buf) free(body_buf);
-                    return NULL;
-                }
-
-                if (parsed_status == 101) {
-                    HttpTransport_close(transport);
-                    if (owned_buf && body_buf) free(body_buf);
-                    return NULL;
-                }
+                if (sscanf(status_line, "HTTP/1.%*d %d", &parsed_status) != 1) goto fail;
+                if (parsed_status < 100 || parsed_status > 999 || parsed_status == 101) goto fail;
 
                 if (parsed_status >= 100 && parsed_status < 200) {
                     informational_count++;
-                    if (informational_count > HTTP_MAX_INFORMATIONAL) {
-                        HttpTransport_close(transport);
-                        if (owned_buf && body_buf) free(body_buf);
-                        return NULL;
-                    }
-
-                    if (!recv_expect_header_block(transport, status_line, sizeof(status_line))) {
-                        HttpTransport_close(transport);
-                        if (owned_buf && body_buf) free(body_buf);
-                        return NULL;
-                    }
+                    if (informational_count > HTTP_MAX_INFORMATIONAL) goto fail;
+                    if (!recv_expect_header_block(transport, status_line, sizeof(status_line))) goto fail;
 
                     if (parsed_status == 100 && !request_body_sent) {
-                        /* 100 Continue 정상 수신: 정확히 1회만 바디를 전송 */
                         if (req->payload_type == PAYLOAD_MULTIPART) {
-                            if (MultipartWriter_stream_send(req->data, req->files, boundary, transport) < 0) {
-                                HttpTransport_close(transport);
-                                if (owned_buf && body_buf) free(body_buf);
-                                return NULL;
-                            }
+                            if (MultipartWriter_stream_send(req->data, req->files, boundary, transport) < 0) goto fail;
                         } else if (body_len > 0 && body_buf) {
-                            if (HttpTransport_send(transport, body_buf, body_len) < 0) {
-                                HttpTransport_close(transport);
-                                if (owned_buf && body_buf) free(body_buf);
-                                return NULL;
-                            }
+                            if (HttpTransport_send(transport, body_buf, body_len) < 0) goto fail;
                         }
                         request_body_sent = true;
                     }
-
-                    /* 100이든 103이든, 파서로 넘기지 않고 계속 200+ 응답을 대기 */
                     continue;
                 }
 
-                /* 200~599 최종 응답 수신: 드디어 파서에게 상태 라인과 함께 위임 */
                 res = HttpResponseParser_parse_with_options(transport, status_line, req->method);
                 break;
             }
         } else {
             if (req->payload_type == PAYLOAD_MULTIPART) {
-                if (MultipartWriter_stream_send(req->data, req->files, boundary, transport) < 0) {
-                    HttpTransport_close(transport);
-                    return NULL;
-                }
+                if (MultipartWriter_stream_send(req->data, req->files, boundary, transport) < 0) goto fail;
             } else if (body_len > 0 && body_buf) {
-                if (HttpTransport_send(transport, body_buf, body_len) < 0) {
-                    HttpTransport_close(transport);
-                    if (owned_buf && body_buf) free(body_buf);
-                    return NULL;
-                }
+                if (HttpTransport_send(transport, body_buf, body_len) < 0) goto fail;
             }
             res = HttpResponseParser_parse_with_options(transport, NULL, req->method);
         }
@@ -428,19 +643,17 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
             free(body_buf);
             body_buf = NULL;
         }
-
-        char last_scheme[16];
-        char last_host[256];
-        int last_port = transport->port;
-        snprintf(last_scheme, sizeof(last_scheme), "%s", transport->scheme);
-        snprintf(last_host, sizeof(last_host), "%s", transport->host);
+        owned_buf = false;
 
         HttpTransport_close(transport);
-        if (!res) break;
+        transport = NULL;
+
+        if (!res) goto fail;
 
         if (res->cookies && res->cookies->getSize(res->cookies) > 0) {
             for (int i = 0; i < res->cookies->getSize(res->cookies); i++) {
                 String* ck_str = (String*)res->cookies->get(res->cookies, i);
+                if (!ck_str || !ck_str->c_str(ck_str)) continue;
                 HttpCookie* cookie = new_HttpCookie(ck_str->c_str(ck_str));
                 if (cookie) {
                     update_cookie_jar(self->cookie_jar, cookie);
@@ -453,17 +666,22 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
            (res->status_code == 301 || res->status_code == 302 || res->status_code == 307 || res->status_code == 308)) {
             const char* loc = hashmap_get_str(res->headers, "Location");
             if (loc) {
+                StrBuf next_sb;
+                sb_init(&next_sb);
                 if (loc[0] == '/') {
-                    snprintf(current_url, sizeof(current_url), "%s://%s:%d%s", last_scheme, last_host, last_port, loc);
+                    sb_appendf(&next_sb, "%s://%s:%d%s", cur.scheme, cur.host, cur.port, loc);
                 } else if (strncmp(loc, "http", 4) == 0) {
-                    strncpy(current_url, loc, sizeof(current_url) - 1);
+                    sb_append(&next_sb, loc);
                 } else {
-                    char* last_slash = strrchr(path_copy, '/');
-                    if (last_slash) *(last_slash + 1) = '\0';
-                    snprintf(current_url, sizeof(current_url), "%s://%s:%d%s/%s", last_scheme, last_host, last_port, path_copy, loc);
-                    normalize_path(current_url);
+                    sb_appendf(&next_sb, "%s://%s:%d/%s", cur.scheme, cur.host, cur.port, loc);
                 }
-                current_url[sizeof(current_url) - 1] = '\0';
+                if (next_sb.oom) {
+                    sb_free(&next_sb);
+                    goto fail;
+                }
+                free(current_url);
+                current_url = next_sb.data;
+                free_parsed_url(&cur);
 
                 RELEASE((Object*)res);
                 res = NULL;
@@ -471,33 +689,68 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
                 continue;
             }
         }
+        free_parsed_url(&cur);
         break;
     }
 
+    free(current_url);
     return res;
+
+fail:
+    sb_free(&head_buf);
+    if (owned_buf && body_buf) free(body_buf);
+    if (transport) HttpTransport_close(transport);
+    free_parsed_url(&cur);
+    free(current_url);
+    if (res) RELEASE((Object*)res);
+    return NULL;
 }
 
 /* =========================================================
  * VTable 래퍼 모음
  * ========================================================= */
 static HttpClientResponse* impl_GET(HttpClient* self, const char* url, HashMap* query_params) {
-    String* s = new_String(url);
+    if (!self || !url) return NULL;
+
+    char* owned_url = NULL;
+    const char* req_url = url;
+
     if (query_params && query_params->getSize(query_params) > 0) {
-        s->append(s, strchr(url, '?') ? "&" : "?");
-        size_t ignore_len;
-        char* qs = build_form_body(query_params, &ignore_len);
-        if (qs) {
-          s->append(s, qs);
-          free(qs);
+        size_t qs_len = 0;
+        char* qs = build_form_body(query_params, &qs_len);
+        if (!qs || qs_len == 0) {
+            free(qs);
+            return NULL;
         }
+
+        const char* hash = strchr(url, '#');
+        size_t base_len = hash ? (size_t)(hash - url) : strlen(url);
+        bool has_q = (memchr(url, '?', base_len) != NULL);
+
+        if (base_len > SIZE_MAX - qs_len - 2) {
+            free(qs);
+            return NULL;
+        }
+        owned_url = (char*)malloc(base_len + 1 + qs_len + 1);
+        if (!owned_url) {
+            free(qs);
+            return NULL;
+        }
+        memcpy(owned_url, url, base_len);
+        owned_url[base_len] = has_q ? '&' : '?';
+        memcpy(owned_url + base_len + 1, qs, qs_len);
+        owned_url[base_len + 1 + qs_len] = '\0';
+        free(qs);
+        req_url = owned_url;
     }
+
     HttpClientRequest req = {
-      .method = "GET",
-      .url = s->c_str(s),
-      .payload_type = PAYLOAD_NONE
+        .method = "GET",
+        .url = req_url,
+        .payload_type = PAYLOAD_NONE
     };
     HttpClientResponse* res = self->execute(self, &req);
-    RELEASE((Object*)s);
+    free(owned_url);
     return res;
 }
 static HttpClientResponse* impl_POST(HttpClient* self, const char* url, HashMap* data, PayloadType type) {
