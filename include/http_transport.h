@@ -16,6 +16,7 @@ typedef struct {
     int read_end;
 
     int io_errno; /* 마지막 송수신 실패의 원인. 0이면 상대가 정상으로 닫음 */
+    int timeout_ms; /* 아무것도 오가지 않는 채로 기다릴 한도. 0 이하면 한도 없음 */
 } HttpTransport;
 
 HttpTransport* HttpTransport_connect(const char* url);

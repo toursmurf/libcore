@@ -1,5 +1,5 @@
 #include "http_client.h"
-#include "http_transport.h"
+#include "http_transport_internal.h"
 #include "http_request_builder.h"
 #include "multipart_writer.h"
 #include "http_response_parser.h"
@@ -12,6 +12,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <ctype.h>
+#include <errno.h>
 #include <arpa/inet.h>
 
 /* [2B-2B V4] Expect-100 클라이언트 헤더 소비 루프 리소스 상한 */
@@ -900,6 +901,7 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
     char* prev_host = NULL;
     int prev_port = 0;
     HttpTransport* transport = NULL;
+    int io_err = 0;
     char* body_buf = NULL;
     bool owned_buf = false;
     StrBuf head_buf;
@@ -1008,8 +1010,11 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
 
         if (head_buf.oom) goto fail;
 
-        transport = HttpTransport_connect(cur.connect_url);
-        if (!transport) goto fail;
+        transport = HttpTransport_connect_timeout(cur.connect_url, self->options.timeout_ms);
+        if (!transport) {
+            io_err = errno;
+            goto fail;
+        }
         if (!transport->host || !transport->path ||
             transport->port != cur.port || strcasecmp(transport->host, cur.host) != 0) {
             goto fail;
@@ -1068,10 +1073,10 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         }
         owned_buf = false;
 
+        if (!res) goto fail;
+
         HttpTransport_close(transport);
         transport = NULL;
-
-        if (!res) goto fail;
 
         if (res->cookies && res->cookies->getSize(res->cookies) > 0) {
             for (int i = 0; i < res->cookies->getSize(res->cookies); i++) {
@@ -1129,11 +1134,15 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
 fail:
     sb_free(&head_buf);
     if (owned_buf && body_buf) free(body_buf);
-    if (transport) HttpTransport_close(transport);
+    if (transport) {
+        io_err = transport->io_errno;
+        HttpTransport_close(transport);
+    }
     free_parsed_url(&cur);
     free(prev_host);
     free(current_url);
     if (res) RELEASE((Object*)res);
+    errno = io_err ? io_err : EIO;
     return NULL;
 }
 
@@ -1245,7 +1254,7 @@ HttpClient* new_HttpClient(EventLoop* loop) {
       return NULL;
     }
 
-    self->options.timeout_ms = 5000;
+    self->options.timeout_ms = 30000;
     self->options.max_redirects = 5;
     self->options.follow_redirects = true;
     self->options.enable_compression = false;

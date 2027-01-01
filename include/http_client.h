@@ -36,6 +36,9 @@ typedef struct HttpCookie {
 HttpCookie* new_HttpCookie(const char* raw_str);
 
 typedef struct {
+    /* 아무것도 오가지 않는 채로 기다리는 시간의 한도(ms). 기본 30000, 0 이하면 한도 없음.
+     * 접속(주소마다), TLS 핸드셰이크, 송신, 수신에서 무엇이든 오갈 때마다 새로 잰다.
+     * 요청 전체에 걸리는 시간의 한도가 아니며, 이름 조회에 걸리는 시간은 들어가지 않는다. */
     int timeout_ms;
     int max_redirects;
     bool follow_redirects;
@@ -76,7 +79,8 @@ struct HttpClient {
     ArrayList* cookie_jar;
 
     /* 요청을 보내고 [OWNED] 응답 객체를 돌려준다. 호출자가 RELEASE를 한 번 한다.
-     * NULL은 응답을 받지 못했다는 뜻이다. 리다이렉트를 끝까지 따라가지 못하면
+     * NULL은 응답을 끝까지 받지 못했다는 뜻이다. 시간이 지나서 그만두었으면 errno가 ETIMEDOUT이다
+     * (다른 실패와 구분하려면 호출하기 전에 errno를 0으로 둔다). 리다이렉트를 끝까지 따라가지 못하면
      * 3xx 응답이 돌아올 수 있으므로 성공 여부는 status_code로 판단한다. */
     HttpClientResponse* (*execute)(HttpClient* self, HttpClientRequest* req);
 

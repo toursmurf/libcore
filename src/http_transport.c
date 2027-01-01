@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "http_transport.h"
+#include "http_transport_internal.h"
 #include "socket_internal.h"
 #include "ssl_client.h"
 #include "tcp_socket.h"
@@ -7,8 +7,9 @@
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
+#include <poll.h>
 
-HttpTransport* HttpTransport_connect(const char* url) {
+HttpTransport* HttpTransport_connect_timeout(const char* url, int timeout_ms) {
     if (!url) return NULL;
 
     HashMap* url_info = parse_url(url);
@@ -37,7 +38,7 @@ HttpTransport* HttpTransport_connect(const char* url) {
 
     Socket* sock = NULL;
     if (strcasecmp(scheme, "https") == 0) {
-        sock = (Socket*)new_SslClient(host, port);
+        sock = SslClient_connect(host, port, timeout_ms);
     } else if (strcasecmp(scheme, "http") == 0) {
         sock = (Socket*)new_TcpClient(host, port);
     }
@@ -50,8 +51,8 @@ HttpTransport* HttpTransport_connect(const char* url) {
     }
 
     /* new_TcpClient는 접속을 시작만 한다. 끝나기 전에 보내면 macOS에서는 바로 실패한다.
-     * new_SslClient는 접속을 마친 소켓을 돌려주므로 바로 통과한다. */
-    if (Socket_wait_connected(sock->fd, 0) != 0 || Socket_set_blocking(sock->fd) != 0) {
+     * SslClient_connect는 접속을 마친 소켓을 돌려주므로 바로 통과한다. */
+    if (Socket_wait_connected(sock->fd, timeout_ms) != 0) {
         int err = errno;
         RELEASE((Object*)sock);
         RELEASE((Object*)url_info);
@@ -62,6 +63,7 @@ HttpTransport* HttpTransport_connect(const char* url) {
     HttpTransport* transport = (HttpTransport*)calloc(1, sizeof(HttpTransport));
     if (transport) {
         transport->sock = sock;
+        transport->timeout_ms = timeout_ms;
         transport->host = strdup(host);
         transport->path = strdup((path && strlen(path) > 0) ? path : "/");
         transport->port = port;
@@ -81,12 +83,35 @@ HttpTransport* HttpTransport_connect(const char* url) {
     return transport;
 }
 
+HttpTransport* HttpTransport_connect(const char* url) {
+    HttpTransport* transport = HttpTransport_connect_timeout(url, 0);
+    if (transport && Socket_set_blocking(transport->sock->fd) != 0) {
+        int err = errno;
+        HttpTransport_close(transport);
+        errno = err;
+        return NULL;
+    }
+    return transport;
+}
+
 /* recv/send가 0이나 -1을 돌려줄 때 errno를 바꾸지 않는 경우가 있다(EOF, 이미 닫힌 소켓).
  * 그래서 호출하기 전에 errno를 0으로 두고, 다시 시도할지는 반환값으로 먼저 판단한다.
  * 다시 시도하지 않고 끝낼 때는 그때의 errno를 io_errno에 남긴다. */
-static bool should_retry(HttpTransport* self, ssize_t n) {
-    if (n == SOCKET_WOULD_BLOCK || (n == -1 && errno == EINTR)) {
+static bool should_retry(HttpTransport* self, ssize_t n, short events) {
+    if (n == -1 && errno == EINTR) {
         return true;
+    }
+    if (n == SOCKET_WOULD_BLOCK) {
+        if (((Object*)self->sock)->type == ssl_socket_class_ptr()) {
+            SSL* ssl = ((SslSocket*)self->sock)->ssl;
+            if (ssl) {
+                if (SSL_want_write(ssl)) events = POLLOUT;
+                else if (SSL_want_read(ssl)) events = POLLIN;
+            }
+        }
+        if (Socket_wait_ready(self->sock->fd, events, self->timeout_ms) == 0) {
+            return true;
+        }
     }
     self->io_errno = errno;
     return false;
@@ -100,10 +125,7 @@ ssize_t HttpTransport_send(HttpTransport* self, const void* buf, size_t len) {
         errno = 0;
         ssize_t n = self->sock->send(self->sock, ptr + total_sent, len - total_sent, NULL, 0);
         if (n <= 0) {
-            if (should_retry(self, n)) {
-                usleep(1000);
-                continue;
-            }
+            if (should_retry(self, n, POLLOUT)) continue;
             return -1;
         }
         total_sent += n;
@@ -117,10 +139,7 @@ ssize_t HttpTransport_recv(HttpTransport* self, void* buf, size_t len) {
         errno = 0;
         ssize_t n = self->sock->recv(self->sock, buf, len, NULL, NULL);
         if (n <= 0) {
-            if (should_retry(self, n)) {
-                usleep(1000);
-                continue;
-            }
+            if (should_retry(self, n, POLLIN)) continue;
             return -1;
         }
         return n;
@@ -135,10 +154,7 @@ int HttpTransport_getc(HttpTransport* self) {
             errno = 0;
             self->read_end = self->sock->recv(self->sock, self->read_buf, sizeof(self->read_buf), NULL, NULL);
             if (self->read_end <= 0) {
-                if (should_retry(self, self->read_end)) {
-                    usleep(1000);
-                    continue;
-                }
+                if (should_retry(self, self->read_end, POLLIN)) continue;
                 return -1;
             }
             break;
