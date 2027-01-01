@@ -336,6 +336,7 @@ HttpClientResponse* HttpResponseParser_parse_with_options(HttpTransport* transpo
                 if (body_buf->writeByte(body_buf, (uint8_t)c) < 0) goto reject;
                 total_eof_bytes++;
             }
+            if (transport->io_errno != 0) goto reject;
         }
 
         res->body_len = body_buf->write_pos;

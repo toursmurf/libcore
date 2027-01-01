@@ -82,9 +82,14 @@ HttpTransport* HttpTransport_connect(const char* url) {
 }
 
 /* recv/send가 0이나 -1을 돌려줄 때 errno를 바꾸지 않는 경우가 있다(EOF, 이미 닫힌 소켓).
- * 그래서 호출하기 전에 errno를 0으로 두고, 다시 시도할지는 반환값으로 먼저 판단한다. */
-static bool should_retry(ssize_t n) {
-    return n == SOCKET_WOULD_BLOCK || (n == -1 && errno == EINTR);
+ * 그래서 호출하기 전에 errno를 0으로 두고, 다시 시도할지는 반환값으로 먼저 판단한다.
+ * 다시 시도하지 않고 끝낼 때는 그때의 errno를 io_errno에 남긴다. */
+static bool should_retry(HttpTransport* self, ssize_t n) {
+    if (n == SOCKET_WOULD_BLOCK || (n == -1 && errno == EINTR)) {
+        return true;
+    }
+    self->io_errno = errno;
+    return false;
 }
 
 ssize_t HttpTransport_send(HttpTransport* self, const void* buf, size_t len) {
@@ -95,7 +100,7 @@ ssize_t HttpTransport_send(HttpTransport* self, const void* buf, size_t len) {
         errno = 0;
         ssize_t n = self->sock->send(self->sock, ptr + total_sent, len - total_sent, NULL, 0);
         if (n <= 0) {
-            if (should_retry(n)) {
+            if (should_retry(self, n)) {
                 usleep(1000);
                 continue;
             }
@@ -112,7 +117,7 @@ ssize_t HttpTransport_recv(HttpTransport* self, void* buf, size_t len) {
         errno = 0;
         ssize_t n = self->sock->recv(self->sock, buf, len, NULL, NULL);
         if (n <= 0) {
-            if (should_retry(n)) {
+            if (should_retry(self, n)) {
                 usleep(1000);
                 continue;
             }
@@ -130,7 +135,7 @@ int HttpTransport_getc(HttpTransport* self) {
             errno = 0;
             self->read_end = self->sock->recv(self->sock, self->read_buf, sizeof(self->read_buf), NULL, NULL);
             if (self->read_end <= 0) {
-                if (should_retry(self->read_end)) {
+                if (should_retry(self, self->read_end)) {
                     usleep(1000);
                     continue;
                 }

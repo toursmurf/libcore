@@ -86,6 +86,17 @@ static ssize_t SslSocket_send_impl(Socket* s, const void* buf, size_t len,
     return (ssize_t)total;
 }
 
+/* 상대가 TLS 종료 알림 없이 연결만 닫았는지 확인한다(OpenSSL 3+). */
+static bool is_plain_eof(void) {
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+    unsigned long e = ERR_peek_error();
+    return ERR_GET_LIB(e) == ERR_LIB_SSL &&
+           ERR_GET_REASON(e) == SSL_R_UNEXPECTED_EOF_WHILE_READING;
+#else
+    return false;
+#endif
+}
+
 static ssize_t SslSocket_recv_impl(Socket* s, void* buf, size_t len,
                                    char* host, int* port) {
     (void)host; (void)port;
@@ -94,6 +105,7 @@ static ssize_t SslSocket_recv_impl(Socket* s, void* buf, size_t len,
     if (!self->ssl || !s->is_open) return -1;
 
     /* [BACKLOG] len > INT_MAX일 때 직접 cast 위험 -> 이번 커밋 범위 제외 */
+    ERR_clear_error();
     int n = SSL_read(self->ssl, buf, (int)len);
     if (n <= 0) {
         int err = SSL_get_error(self->ssl, n);
@@ -107,6 +119,8 @@ static ssize_t SslSocket_recv_impl(Socket* s, void* buf, size_t len,
                 return SOCKET_WOULD_BLOCK;
             }
             s->is_open = false;
+        } else if (err == SSL_ERROR_SSL && !is_plain_eof()) {
+            errno = EPROTO;
         }
         return -1;
     }

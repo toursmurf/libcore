@@ -14,6 +14,8 @@ typedef struct {
     char read_buf[8192];
     int read_pos;
     int read_end;
+
+    int io_errno; /* 마지막 송수신 실패의 원인. 0이면 상대가 정상으로 닫음 */
 } HttpTransport;
 
 HttpTransport* HttpTransport_connect(const char* url);
