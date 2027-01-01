@@ -214,7 +214,18 @@ fail:
 
 void HttpTransport_close(HttpTransport* self) {
     if (!self) return;
-    if (self->sock) RELEASE((Object*)self->sock);
+    if (self->sock) {
+        /* 블로킹이면 TLS를 닫을 때 상대의 종료 알림을 끝없이 기다린다.
+         * 논블로킹으로 바꾸지 못했을 때만 종료 알림 교환을 건너뛴다. */
+        if (Socket_set_nonblocking(self->sock->fd) != 0 &&
+            ((Object*)self->sock)->type == ssl_socket_class_ptr()) {
+            SslSocket* ssl_sock = (SslSocket*)self->sock;
+            if (ssl_sock->ssl) {
+                SSL_set_shutdown(ssl_sock->ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
+            }
+        }
+        RELEASE((Object*)self->sock);
+    }
     if (self->host) free(self->host);
     if (self->path) free(self->path);
     free(self);

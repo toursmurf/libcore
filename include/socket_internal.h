@@ -14,6 +14,9 @@ int Socket_wait_connected(int fd);
 /* 블로킹 방식으로 바꾼다. 성공 0, 실패 -1(errno). */
 int Socket_set_blocking(int fd);
 
+/* 논블로킹 방식으로 바꾼다. 성공 0, 실패 -1(errno). */
+int Socket_set_nonblocking(int fd);
+
 /* IPv4 주소나 이름을 주소로 바꾼다. 성공 0, 실패 -1(errno).
  * 바꾸지 못하면 반드시 실패한다. 실패를 무시하면 0.0.0.0(모든 주소)이 된다.
  * "localhost"는 조회하지 않고 항상 127.0.0.1이다.

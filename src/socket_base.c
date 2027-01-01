@@ -171,6 +171,12 @@ int Socket_set_blocking(int fd) {
     return fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == -1 ? -1 : 0;
 }
 
+int Socket_set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags == -1) return -1;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1 ? -1 : 0;
+}
+
 // ----------------------------------------------------------------------------
 // [내부] 주소 변환
 // ----------------------------------------------------------------------------
