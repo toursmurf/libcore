@@ -68,11 +68,16 @@ HttpTransport* HttpTransport_connect(const char* url) {
         strncpy(transport->scheme, scheme, sizeof(transport->scheme) - 1);
         transport->read_pos = 0;
         transport->read_end = 0;
+        if (!transport->host || !transport->path) {
+            HttpTransport_close(transport);
+            transport = NULL;
+        }
     } else {
         RELEASE((Object*)sock);
     }
 
     RELEASE((Object*)url_info);
+    if (!transport) errno = ENOMEM;
     return transport;
 }
 
@@ -118,7 +123,7 @@ ssize_t HttpTransport_recv(HttpTransport* self, void* buf, size_t len) {
 }
 
 int HttpTransport_getc(HttpTransport* self) {
-    if (!self) return -1;
+    if (!self || !self->sock) return -1;
     if (self->read_pos >= self->read_end) {
         self->read_pos = 0;
         while (1) {
