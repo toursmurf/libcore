@@ -51,7 +51,7 @@ HttpTransport* HttpTransport_connect(const char* url) {
 
     /* new_TcpClient는 접속을 시작만 한다. 끝나기 전에 보내면 macOS에서는 바로 실패한다.
      * new_SslClient는 접속을 마친 소켓을 돌려주므로 바로 통과한다. */
-    if (Socket_wait_connected(sock->fd) != 0 || Socket_set_blocking(sock->fd) != 0) {
+    if (Socket_wait_connected(sock->fd, 0) != 0 || Socket_set_blocking(sock->fd) != 0) {
         int err = errno;
         RELEASE((Object*)sock);
         RELEASE((Object*)url_info);

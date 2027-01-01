@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <poll.h>
+#include <sys/ioctl.h>
+#include <time.h>
 #include <netdb.h>
 #include <strings.h>
 #include <arpa/inet.h>
@@ -147,16 +149,61 @@ void Socket_init_base(Socket* self, int fd, SocketProtocol protocol) {
 // ----------------------------------------------------------------------------
 // [내부] 동기 소켓 전환
 // ----------------------------------------------------------------------------
-int Socket_wait_connected(int fd) {
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+/* 보냈지만 상대가 아직 받지 못한 바이트 수. 알 수 없으면 0 */
+static int unsent_bytes(int fd) {
+    int saved = errno;
+    int n = 0;
+#if defined(__APPLE__)
+    socklen_t len = sizeof(n);
+    if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &n, &len) != 0) n = 0;
+#elif defined(TIOCOUTQ)
+    if (ioctl(fd, TIOCOUTQ, &n) != 0) n = 0;
+#else
+    (void)fd;
+#endif
+    errno = saved;
+    return n > 0 ? n : 0;
+}
+
+#define UNSENT_CHECK_MS 200
+
+int Socket_wait_ready(int fd, short events, int timeout_ms) {
     /* poll은 음수 fd를 무시하므로 그대로 두면 끝나지 않는다 */
     if (fd < 0) { errno = EBADF; return -1; }
 
-    struct pollfd p = { .fd = fd, .events = POLLOUT };
-    int r;
-    do {
-        r = poll(&p, 1, -1);
-    } while (r < 0 && errno == EINTR);
-    if (r < 0) return -1;
+    struct pollfd p = { .fd = fd, .events = events };
+    bool limited = timeout_ms > 0;
+    long long deadline = limited ? now_ms() + timeout_ms : 0;
+    int unsent = limited ? unsent_bytes(fd) : 0;
+    for (;;) {
+        int left = -1;
+        if (limited) {
+            long long rest = deadline - now_ms();
+            if (rest <= 0) { errno = ETIMEDOUT; return -1; }
+            left = (unsent > 0 && rest > UNSENT_CHECK_MS) ? UNSENT_CHECK_MS : (int)rest;
+        }
+        int r = poll(&p, 1, left);
+        if (r > 0) {
+            if (p.revents & POLLNVAL) { errno = EBADF; return -1; }
+            return 0;
+        }
+        if (r < 0 && errno != EINTR) return -1;
+        if (unsent > 0) {
+            int now = unsent_bytes(fd);
+            if (now < unsent) deadline = now_ms() + timeout_ms;
+            unsent = now;
+        }
+    }
+}
+
+int Socket_wait_connected(int fd, int timeout_ms) {
+    if (Socket_wait_ready(fd, POLLOUT, timeout_ms) != 0) return -1;
 
     int err = 0;
     socklen_t len = sizeof(err);
@@ -570,7 +617,7 @@ static Socket* to_sync(Socket* sock, bool connecting, Exception** out_err) {
 
     int code = ERR_SOCK_CREATE;
     const char* msg = "Failed to switch socket to blocking mode";
-    if (connecting && Socket_wait_connected(sock->fd) != 0) {
+    if (connecting && Socket_wait_connected(sock->fd, 0) != 0) {
         code = ERR_SOCK_CONNECT;
         msg = "Failed to connect TCP Client";
     } else if (Socket_set_blocking(sock->fd) == 0) {
