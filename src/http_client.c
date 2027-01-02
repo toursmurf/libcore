@@ -73,16 +73,19 @@ HttpMultipartFile* new_HttpMultipartFile(const char* filename, const char* conte
     self->filename = new_String(filename ? filename : "unknown.bin");
     if (!self->filename) { RELEASE((Object*)self); return NULL; }
 
-    self->content_type = content_type ? new_String(content_type) : NULL;
+    if (content_type) {
+        self->content_type = new_String(content_type);
+        if (!self->content_type) { RELEASE((Object*)self); return NULL; }
+    }
     self->size = size;
 
-    if (data && size > 0) {
-        self->data = malloc(size);
+    if (data) {
+        self->data = size > 0 ? malloc(size) : calloc(1, 1);
         if (!self->data) {
             RELEASE((Object*)self);
             return NULL;
         }
-        memcpy(self->data, data, size);
+        if (size > 0) memcpy(self->data, data, size);
     }
     return self;
 }

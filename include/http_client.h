@@ -17,6 +17,9 @@ typedef struct HttpMultipartFile {
     size_t size;
 } HttpMultipartFile;
 
+/* data를 복사해 메모리에 든 파일을 만들고, size가 0이면 빈 파일이다.
+ * data가 NULL이면 보낼 때 filename을 이 컴퓨터의 파일 경로로 보고 그 내용을 읽어 보낸다.
+ * 그러므로 외부에서 받은 이름을 쓸 때는 data를 NULL로 넘기지 않는다. */
 HttpMultipartFile* new_HttpMultipartFile(const char* filename, const char* content_type, const void* data, size_t size);
 
 /* 쿠키의 전송 범위(domain):
