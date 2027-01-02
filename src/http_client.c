@@ -1148,8 +1148,11 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         }
 
         sb_init(&head_buf);
-        sb_appendf(&head_buf, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: WebCore-Client/1.5\r\nAccept: */*\r\n",
-                   cur_method, cur.target, cur.host);
+        sb_appendf(&head_buf, "%s %s HTTP/1.1\r\nHost: %s", cur_method, cur.target, cur.host);
+        if (cur.port != ((strcmp(cur.scheme, "https") == 0) ? 443 : 80)) {
+            sb_appendf(&head_buf, ":%d", cur.port);
+        }
+        sb_append(&head_buf, "\r\nUser-Agent: WebCore-Client/1.5\r\nAccept: */*\r\n");
 
         if (self->options.enable_compression) {
             sb_append(&head_buf, "Accept-Encoding: gzip, deflate\r\n");
