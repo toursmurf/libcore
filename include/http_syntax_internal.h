@@ -29,4 +29,14 @@ static inline bool http_is_token(const char* s) {
     return true;
 }
 
+static inline bool http_is_field_value(const char* s) {
+    if (!s) return false;
+    for (const char* p = s; *p != '\0'; p++) {
+        if (*p != '\t' && http_is_ctl(*p)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 #endif /* HTTP_SYNTAX_INTERNAL_H */

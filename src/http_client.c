@@ -110,7 +110,7 @@ static char* trim_cookie_part(char* s) {
 }
 
 HttpCookie* new_HttpCookie(const char* raw_str) {
-    if (!raw_str) return NULL;
+    if (!http_is_field_value(raw_str)) return NULL;
     HttpCookie* cookie = (HttpCookie*)calloc(1, sizeof(HttpCookie));
     if (!cookie) return NULL;
     Object_Init((Object*)cookie, &_HttpCookie_Class);
@@ -215,12 +215,75 @@ static void HttpClient_finalize(Object* obj) {
 }
 static const Class _HttpClient_Class = { .name = "HttpClient", .size = sizeof(HttpClient), .finalize = HttpClient_finalize };
 
+typedef struct {
+    const char* name;
+    const char* found;
+    const char* self_key;
+} PickRemoveHeaderCiCtx;
+
+static bool pick_remove_header_ci_cb(const char* key, Object* value, void* ctx) {
+    PickRemoveHeaderCiCtx* fc = (PickRemoveHeaderCiCtx*)ctx;
+    if (!key || strcasecmp(key, fc->name) != 0) return true;
+    String* sv = (String*)value;
+    bool aliases_val = sv && ((Object*)sv)->type == &stringClass &&
+                       atomic_load(&((Object*)sv)->ref_count) <= 1 &&
+                       sv->value && sv->length >= 0 &&
+                       (uintptr_t)fc->name >= (uintptr_t)sv->value &&
+                       (uintptr_t)fc->name <= (uintptr_t)sv->value + (size_t)sv->length;
+    if (key == fc->name || aliases_val) {
+        fc->self_key = key;
+        return true;
+    }
+    fc->found = key;
+    return false;
+}
+
+static void remove_header_ci(HashMap* headers, const char* name) {
+    if (!headers || !name) return;
+    int saved_errno = errno;
+    for (;;) {
+        PickRemoveHeaderCiCtx fc = { .name = name, .found = NULL, .self_key = NULL };
+        headers->iterate(headers, pick_remove_header_ci_cb, &fc);
+        if (fc.found) {
+            headers->remove(headers, fc.found);
+        } else {
+            if (fc.self_key) headers->remove(headers, fc.self_key);
+            break;
+        }
+    }
+    errno = saved_errno;
+}
+
 static void impl_setHeader(HttpClient* self, const char* key, const char* value) {
-    if (!self || !key || !value) return;
-    String* k = new_String(key); String* v = new_String(value);
-    if (k && v) self->default_headers->put(self->default_headers, k->c_str(k), (Object*)v);
-    if (k) RELEASE((Object*)k);
-    if (v) RELEASE((Object*)v);
+    if (!self || !self->default_headers) return;
+    if (!http_is_token(key)) {
+        errno = EINVAL;
+        return;
+    }
+    if (!value) {
+        remove_header_ci(self->default_headers, key);
+        return;
+    }
+    if (!http_is_field_value(value)) {
+        remove_header_ci(self->default_headers, key);
+        errno = EINVAL;
+        return;
+    }
+    int saved_errno = errno;
+    char* key_copy = strdup(key);
+    String* v = key_copy ? new_String(value) : NULL;
+    remove_header_ci(self->default_headers, key_copy ? key_copy : key);
+    if (!key_copy || !v) {
+        free(key_copy);
+        if (v) RELEASE((Object*)v);
+        errno = ENOMEM;
+        return;
+    }
+    self->default_headers->put(self->default_headers, key_copy, (Object*)v);
+    RELEASE((Object*)v);
+    bool stored = self->default_headers->hasKey(self->default_headers, key_copy);
+    free(key_copy);
+    errno = stored ? saved_errno : ENOMEM;
 }
 static void impl_setBearerToken(HttpClient* self, const char* token) {
     if (!self || !token) return;
@@ -851,6 +914,7 @@ static char* sanitize_location(const char* raw_loc, bool* out_oom) {
 typedef struct {
     StrBuf* sb;
     bool keep_credentials;
+    bool invalid;
 } DefaultHeaderEmitCtx;
 
 static bool is_credential_header(const char* key) {
@@ -877,12 +941,16 @@ static bool can_keep_credentials(const char* prev_scheme, const char* prev_host,
 static bool emit_default_header_cb(const char* key, Object* value, void* ctx) {
     DefaultHeaderEmitCtx* ec = (DefaultHeaderEmitCtx*)ctx;
     String* v = (String*)value;
-    if (key && v && v->c_str(v)) {
-        if (!ec->keep_credentials && is_credential_header(key)) {
-            return true;
-        }
-        sb_appendf(ec->sb, "%s: %s\r\n", key, v->c_str(v));
+    if (!v) return true;
+    const char* val = (((Object*)v)->type == &stringClass) ? v->c_str(v) : NULL;
+    if (!http_is_token(key) || !http_is_field_value(val)) {
+        ec->invalid = true;
+        return false;
     }
+    if (!ec->keep_credentials && is_credential_header(key)) {
+        return true;
+    }
+    sb_appendf(ec->sb, "%s: %s\r\n", key, val);
     return !ec->sb->oom;
 }
 
@@ -1028,6 +1096,10 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
             owned_buf = (body_buf != NULL);
         } else if (cur_payload == PAYLOAD_RAW) {
             if (req->raw_body_len > 0 && !req->raw_body) goto fail;
+            if (req->raw_content_type && !http_is_field_value(req->raw_content_type)) {
+                io_err = EINVAL;
+                goto fail;
+            }
             body_buf = (char*)req->raw_body;
             body_len = req->raw_body_len;
             content_type = req->raw_content_type;
@@ -1059,9 +1131,14 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         if (self->default_headers) {
             DefaultHeaderEmitCtx hctx = {
                 .sb = &head_buf,
-                .keep_credentials = keep_credentials
+                .keep_credentials = keep_credentials,
+                .invalid = false
             };
             self->default_headers->iterate(self->default_headers, emit_default_header_cb, &hctx);
+            if (hctx.invalid) {
+                io_err = EINVAL;
+                goto fail;
+            }
         }
 
         if (self->cookie_jar && self->cookie_jar->getSize(self->cookie_jar) > 0) {
@@ -1072,6 +1149,11 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
             for (int i = 0; i < self->cookie_jar->getSize(self->cookie_jar); i++) {
                 HttpCookie* c = (HttpCookie*)self->cookie_jar->get(self->cookie_jar, i);
                 if (c && c->name && c->value && cookie_matches(c, cur.scheme, cur.host, cur.path)) {
+                    if (!http_is_field_value(c->name) || !http_is_field_value(c->value)) {
+                        sb_free(&ck_buf);
+                        io_err = EINVAL;
+                        goto fail;
+                    }
                     if (sent_cookies > 0) sb_append(&ck_buf, "; ");
                     sb_appendf(&ck_buf, "%s=%s", c->name, c->value);
                     sent_cookies++;

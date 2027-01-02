@@ -98,6 +98,10 @@ struct HttpClient {
      * Authorization, Proxy-Authorization, Cookie 헤더는 전송에서 제외한다
      * (단, 같은 호스트의 http:80 → https:443 이동은 유지하며 default_headers 원본은 바꾸지 않는다).
      * X-API-Key 등 사용자 정의 비밀 헤더는 이름으로 구분할 수 없어 그대로 전송된다. */
+    /* setHeader는 이름의 대소문자를 구분하지 않으며 같은 이름의 헤더를 새 값으로 바꾼다.
+     * 이름이 잘못되었으면 아무것도 바꾸지 않는다. 값에 줄바꿈 같은 제어문자가 있거나 메모리가
+     * 모자라면 새 값을 넣지 않고 옛 값도 남기지 않으며, 값이 NULL이면 지우기만 한다.
+     * 실패하면 errno가 EINVAL이나 ENOMEM이다 (확인하려면 호출하기 전에 errno를 0으로 둔다). */
     void (*setHeader)(HttpClient* self, const char* key, const char* value);
     void (*setBearerToken)(HttpClient* self, const char* token);
 };
