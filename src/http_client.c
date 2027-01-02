@@ -1,5 +1,6 @@
 #include "http_client.h"
 #include "http_transport_internal.h"
+#include "http_syntax_internal.h"
 #include "http_request_builder.h"
 #include "multipart_writer.h"
 #include "http_response_parser.h"
@@ -578,6 +579,11 @@ static bool parse_http_url(const char* raw_url, ParsedHttpUrl* out, bool* out_oo
     const char* hash = strchr(raw_url, '#');
     size_t eff_len = hash ? (size_t)(hash - raw_url) : strlen(raw_url);
     const char* end = raw_url + eff_len;
+    for (const char* p = raw_url; p < end; p++) {
+        if (*p == ' ' || http_is_ctl(*p)) {
+            return false;
+        }
+    }
 
     const char* scheme = NULL;
     int default_port = 80;
@@ -771,6 +777,77 @@ static bool resolve_redirect_url(const ParsedHttpUrl* base, const char* loc,
     return *out_url != NULL;
 }
 
+static char* sanitize_location(const char* raw_loc, bool* out_oom) {
+    if (out_oom) *out_oom = false;
+    if (!raw_loc) return NULL;
+
+    const char* s = raw_loc;
+    size_t len = strlen(s);
+    while (len > 0 && (*s == ' ' || *s == '\t')) {
+        s++;
+        len--;
+    }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        len--;
+    }
+
+    const char* hash = (const char*)memchr(s, '#', len);
+    if (hash) {
+        len = (size_t)(hash - s);
+    }
+    if (len == 0) return NULL;
+
+    for (size_t i = 0; i < len; i++) {
+        if (http_is_ctl(s[i])) {
+            return NULL;
+        }
+    }
+
+    size_t colon_pos = 0;
+    size_t auth_start = 0;
+    bool has_auth = false;
+    if (len >= 2 && s[0] == '/' && s[1] == '/') {
+        auth_start = 2;
+        has_auth = true;
+    } else if (has_uri_scheme(s, len, &colon_pos) &&
+               len >= colon_pos + 3 &&
+               memcmp(s + colon_pos, "://", 3) == 0) {
+        auth_start = colon_pos + 3;
+        has_auth = true;
+    }
+    if (has_auth) {
+        size_t auth_end = auth_start;
+        while (auth_end < len && s[auth_end] != '/' && s[auth_end] != '?') {
+            if (s[auth_end] == ' ') {
+                return NULL;
+            }
+            auth_end++;
+        }
+    }
+
+    StrBuf sb;
+    sb_init(&sb);
+    size_t seg_start = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == ' ') {
+            if (i > seg_start) {
+                sb_append_n(&sb, s + seg_start, i - seg_start);
+            }
+            sb_append_n(&sb, "%20", 3);
+            seg_start = i + 1;
+        }
+    }
+    if (len > seg_start) {
+        sb_append_n(&sb, s + seg_start, len - seg_start);
+    }
+    if (sb.oom) {
+        sb_free(&sb);
+        if (out_oom) *out_oom = true;
+        return NULL;
+    }
+    return sb.data;
+}
+
 typedef struct {
     StrBuf* sb;
     bool keep_credentials;
@@ -910,9 +987,15 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
     StrBuf head_buf;
     sb_init(&head_buf);
 
+    if (!http_is_token(cur_method)) {
+        io_err = EINVAL;
+        goto fail;
+    }
+
     for (;;) {
         bool url_oom = false;
         if (!parse_http_url(current_url, &cur, &url_oom)) {
+            io_err = url_oom ? ENOMEM : EINVAL;
             goto fail;
         }
         if (prev_host) {
@@ -930,11 +1013,17 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         char local_ct_buf[128] = {0};
 
         if (cur_payload == PAYLOAD_FORM) {
-            if (!encode_map_body(req->data, false, &body_buf, &body_len)) goto fail;
+            if (!encode_map_body(req->data, false, &body_buf, &body_len)) {
+                io_err = ENOMEM;
+                goto fail;
+            }
             content_type = "application/x-www-form-urlencoded";
             owned_buf = (body_buf != NULL);
         } else if (cur_payload == PAYLOAD_JSON) {
-            if (!encode_map_body(req->data, true, &body_buf, &body_len)) goto fail;
+            if (!encode_map_body(req->data, true, &body_buf, &body_len)) {
+                io_err = ENOMEM;
+                goto fail;
+            }
             content_type = "application/json";
             owned_buf = (body_buf != NULL);
         } else if (cur_payload == PAYLOAD_RAW) {
@@ -990,12 +1079,14 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
             }
             if (ck_buf.oom) {
                 sb_free(&ck_buf);
+                io_err = ENOMEM;
                 goto fail;
             }
             if (sent_cookies > 0) {
                 sb_append(&ck_buf, "\r\n");
                 if (ck_buf.oom) {
                     sb_free(&ck_buf);
+                    io_err = ENOMEM;
                     goto fail;
                 }
                 sb_append_n(&head_buf, ck_buf.data, ck_buf.len);
@@ -1011,7 +1102,10 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         }
         sb_appendf(&head_buf, "Content-Length: %zu\r\nConnection: close\r\n\r\n", body_len);
 
-        if (head_buf.oom) goto fail;
+        if (head_buf.oom) {
+            io_err = ENOMEM;
+            goto fail;
+        }
 
         transport = HttpTransport_connect_timeout(cur.connect_url, self->options.timeout_ms);
         if (!transport) {
@@ -1101,7 +1195,10 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
             const char* loc = find_header_ci(res->headers, "Location");
             char* next_url = NULL;
             bool loc_oom = false;
-            if (loc && resolve_redirect_url(&cur, loc, &next_url, &loc_oom)) {
+            char* clean_loc = loc ? sanitize_location(loc, &loc_oom) : NULL;
+            bool resolved = clean_loc && resolve_redirect_url(&cur, clean_loc, &next_url, &loc_oom);
+            free(clean_loc);
+            if (resolved) {
                 if (res->status_code == 303) {
                     if (strcasecmp(cur_method, "HEAD") != 0) {
                         cur_method = "GET";
@@ -1124,7 +1221,10 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
                 redirect_count++;
                 continue;
             }
-            if (loc_oom) goto fail;
+            if (loc_oom) {
+                io_err = ENOMEM;
+                goto fail;
+            }
         }
         free_parsed_url(&cur);
         break;
