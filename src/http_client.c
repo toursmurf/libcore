@@ -726,9 +726,10 @@ typedef struct {
 
 static bool find_header_ci_cb(const char* key, Object* value, void* ctx) {
     HeaderLookupCtx* h = (HeaderLookupCtx*)ctx;
-    if (key && strcasecmp(key, h->target) == 0) {
+    if (key && value && ((Object*)value)->type == &stringClass &&
+        strcasecmp(key, h->target) == 0) {
         String* s = (String*)value;
-        h->found = s ? s->c_str(s) : NULL;
+        h->found = s->c_str(s);
         return false;
     }
     return true;
@@ -941,8 +942,32 @@ static char* sanitize_location(const char* raw_loc, bool* out_oom) {
 typedef struct {
     StrBuf* sb;
     bool keep_credentials;
+    bool skip_content_type;
+    bool seen_host;
     bool invalid;
 } DefaultHeaderEmitCtx;
+
+static bool is_library_only_header(const char* key) {
+    return strcasecmp(key, "Content-Length") == 0 ||
+           strcasecmp(key, "Transfer-Encoding") == 0 ||
+           strcasecmp(key, "Connection") == 0 ||
+           strcasecmp(key, "Expect") == 0;
+}
+
+static bool sb_has_header_ci(const StrBuf* sb, const char* key) {
+    if (!sb || !sb->data || !key) return false;
+    size_t klen = strlen(key);
+    const char* p = strstr(sb->data, "\r\n");
+    while (p) {
+        p += 2;
+        if (*p == '\0') break;
+        if (strncasecmp(p, key, klen) == 0 && p[klen] == ':') {
+            return true;
+        }
+        p = strstr(p, "\r\n");
+    }
+    return false;
+}
 
 static bool is_credential_header(const char* key) {
     if (!key) return false;
@@ -974,8 +999,22 @@ static bool emit_default_header_cb(const char* key, Object* value, void* ctx) {
         ec->invalid = true;
         return false;
     }
-    if (!ec->keep_credentials && is_credential_header(key)) {
+    if (strcasecmp(key, "Host") == 0) {
+        if (ec->seen_host) {
+            ec->invalid = true;
+            return false;
+        }
+        ec->seen_host = true;
         return true;
+    }
+    if (is_library_only_header(key) ||
+        (ec->skip_content_type && strcasecmp(key, "Content-Type") == 0) ||
+        (!ec->keep_credentials && is_credential_header(key))) {
+        return true;
+    }
+    if (sb_has_header_ci(ec->sb, key)) {
+        ec->invalid = true;
+        return false;
     }
     sb_appendf(ec->sb, "%s: %s\r\n", key, val);
     return !ec->sb->oom;
@@ -1147,14 +1186,28 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
             goto fail;
         }
 
-        sb_init(&head_buf);
-        sb_appendf(&head_buf, "%s %s HTTP/1.1\r\nHost: %s", cur_method, cur.target, cur.host);
-        if (cur.port != ((strcmp(cur.scheme, "https") == 0) ? 443 : 80)) {
-            sb_appendf(&head_buf, ":%d", cur.port);
-        }
-        sb_append(&head_buf, "\r\nUser-Agent: WebCore-Client/1.5\r\nAccept: */*\r\n");
+        bool force_content_type = (cur_payload == PAYLOAD_MULTIPART) ||
+                                  (cur_payload == PAYLOAD_RAW && content_type != NULL);
+        const char* user_host = keep_credentials ? find_header_ci(self->default_headers, "Host") : NULL;
 
-        if (self->options.enable_compression) {
+        sb_init(&head_buf);
+        if (user_host) {
+            sb_appendf(&head_buf, "%s %s HTTP/1.1\r\nHost: %s\r\n", cur_method, cur.target, user_host);
+        } else {
+            sb_appendf(&head_buf, "%s %s HTTP/1.1\r\nHost: %s", cur_method, cur.target, cur.host);
+            if (cur.port != ((strcmp(cur.scheme, "https") == 0) ? 443 : 80)) {
+                sb_appendf(&head_buf, ":%d", cur.port);
+            }
+            sb_append(&head_buf, "\r\n");
+        }
+        if (!find_header_ci(self->default_headers, "User-Agent")) {
+            sb_append(&head_buf, "User-Agent: WebCore-Client/1.5\r\n");
+        }
+        if (!find_header_ci(self->default_headers, "Accept")) {
+            sb_append(&head_buf, "Accept: */*\r\n");
+        }
+        if (self->options.enable_compression &&
+            !find_header_ci(self->default_headers, "Accept-Encoding")) {
             sb_append(&head_buf, "Accept-Encoding: gzip, deflate\r\n");
         }
 
@@ -1162,6 +1215,8 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
             DefaultHeaderEmitCtx hctx = {
                 .sb = &head_buf,
                 .keep_credentials = keep_credentials,
+                .skip_content_type = force_content_type,
+                .seen_host = false,
                 .invalid = false
             };
             self->default_headers->iterate(self->default_headers, emit_default_header_cb, &hctx);
@@ -1209,7 +1264,7 @@ static HttpClientResponse* impl_execute(HttpClient* self, HttpClientRequest* req
         bool expect_100 = (cur_payload == PAYLOAD_MULTIPART && self->options.expect_100_continue);
         if (expect_100) sb_append(&head_buf, "Expect: 100-continue\r\n");
 
-        if (content_type) {
+        if (content_type && (force_content_type || !sb_has_header_ci(&head_buf, "Content-Type"))) {
             sb_appendf(&head_buf, "Content-Type: %s\r\n", content_type);
         }
         sb_appendf(&head_buf, "Content-Length: %zu\r\nConnection: close\r\n\r\n", body_len);
