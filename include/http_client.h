@@ -103,6 +103,8 @@ struct HttpClient {
      * 모자라면 새 값을 넣지 않고 옛 값도 남기지 않으며, 값이 NULL이면 지우기만 한다.
      * 실패하면 errno가 EINVAL이나 ENOMEM이다 (확인하려면 호출하기 전에 errno를 0으로 둔다). */
     void (*setHeader)(HttpClient* self, const char* key, const char* value);
+    /* Authorization을 새 Bearer 토큰으로 바꾼다. token이 NULL이면 지우기만 하고, 빈 문자열이면 EINVAL이다.
+     * 실패하면 setHeader와 같이 옛 토큰도 남지 않는다. 그러므로 실패하면 다음 요청은 인증 없이 나간다. */
     void (*setBearerToken)(HttpClient* self, const char* token);
 };
 

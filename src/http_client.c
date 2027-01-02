@@ -286,9 +286,36 @@ static void impl_setHeader(HttpClient* self, const char* key, const char* value)
     errno = stored ? saved_errno : ENOMEM;
 }
 static void impl_setBearerToken(HttpClient* self, const char* token) {
-    if (!self || !token) return;
-    char buf[4096]; snprintf(buf, sizeof(buf), "Bearer %s", token);
+    if (!self) return;
+    if (!token) {
+        self->setHeader(self, "Authorization", NULL);
+        return;
+    }
+    if (token[0] == '\0') {
+        self->setHeader(self, "Authorization", NULL);
+        errno = EINVAL;
+        return;
+    }
+    size_t tlen = strlen(token);
+    if (tlen > SIZE_MAX - 8) {
+        remove_header_ci(self->default_headers, "Authorization");
+        errno = ENOMEM;
+        return;
+    }
+    int saved_errno = errno;
+    char* buf = (char*)malloc(7 + tlen + 1);
+    if (!buf) {
+        remove_header_ci(self->default_headers, "Authorization");
+        errno = ENOMEM;
+        return;
+    }
+    memcpy(buf, "Bearer ", 7);
+    memcpy(buf + 7, token, tlen + 1);
+    errno = saved_errno;
     self->setHeader(self, "Authorization", buf);
+    saved_errno = errno;
+    free(buf);
+    errno = saved_errno;
 }
 
 /* =========================================================
