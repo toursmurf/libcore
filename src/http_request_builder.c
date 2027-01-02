@@ -1,6 +1,9 @@
 #include "http_request_builder.h"
 #include "string_obj.h"
 #include "arraylist.h"
+#include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -120,61 +123,97 @@ char* multipart_filename_escape(const char* str) {
     return buf;
 }
 
-char* build_form_body(HashMap* data, size_t* out_len) {
-    if (!data || data->getSize(data) == 0) { *out_len = 0; return NULL; }
-    String* s = new_String("");
-    if (!s) return NULL;
+static bool append_checked(String* s, const char* piece, size_t* expected_len) {
+    size_t plen = strlen(piece);
+    if (plen > (size_t)INT_MAX - *expected_len) return false;
+    s->append(s, piece);
+    *expected_len += plen;
+    return (size_t)s->length_f(s) == *expected_len;
+}
+
+static char* build_map_body(HashMap* data, size_t* out_len, bool is_json) {
+    if (out_len) *out_len = 0;
+    if (!data || (!is_json && data->getSize(data) == 0)) return NULL;
+
+    String* s = new_String(is_json ? "{" : "");
+    if (!s) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t expected_len = is_json ? 1 : 0;
 
     ArrayList* keys = data->keys(data);
-    if (keys) {
-        for (int i = 0; i < keys->getSize(keys); i++) {
-            String* k = (String*)keys->get(keys, i);
-            String* v = (String*)data->get(data, k->c_str(k));
-            if (k && v) {
-                if (i > 0) s->append(s, "&");
-                char* ek = url_encode(k->c_str(k));
-                char* ev = url_encode(v->c_str(v));
-                if (ek && ev) {
-                    s->append(s, ek); s->append(s, "="); s->append(s, ev);
-                }
-                if (ek) free(ek);
-                if (ev) free(ev);
+    if (!keys || keys->getSize(keys) != data->getSize(data)) {
+        if (keys) RELEASE((Object*)keys);
+        RELEASE((Object*)s);
+        errno = ENOMEM;
+        return NULL;
+    }
+
+    size_t count = 0;
+    int key_count = keys->getSize(keys);
+    for (int i = 0; i < key_count; i++) {
+        String* k = (String*)keys->get(keys, i);
+        const char* ks = (k && k->c_str) ? k->c_str(k) : NULL;
+        String* v = ks ? (String*)data->get(data, ks) : NULL;
+        const char* vs = (v && v->c_str) ? v->c_str(v) : NULL;
+        if (!ks || !vs) continue;
+
+        if (count > 0 && !append_checked(s, is_json ? "," : "&", &expected_len)) {
+            RELEASE((Object*)keys);
+            RELEASE((Object*)s);
+            errno = ENOMEM;
+            return NULL;
+        }
+
+        char* ek = is_json ? json_escape(ks) : url_encode(ks);
+        char* ev = ek ? (is_json ? json_escape(vs) : url_encode(vs)) : NULL;
+        bool ok = ek && ev;
+        if (ok) {
+            if (is_json) {
+                ok = append_checked(s, "\"", &expected_len) &&
+                     append_checked(s, ek, &expected_len) &&
+                     append_checked(s, "\":\"", &expected_len) &&
+                     append_checked(s, ev, &expected_len) &&
+                     append_checked(s, "\"", &expected_len);
+            } else {
+                ok = append_checked(s, ek, &expected_len) &&
+                     append_checked(s, "=", &expected_len) &&
+                     append_checked(s, ev, &expected_len);
             }
         }
-        RELEASE((Object*)keys);
+        free(ek);
+        free(ev);
+        if (!ok) {
+            RELEASE((Object*)keys);
+            RELEASE((Object*)s);
+            errno = ENOMEM;
+            return NULL;
+        }
+        count++;
     }
-    *out_len = s->length_f(s);
+    RELEASE((Object*)keys);
+
+    if (is_json && !append_checked(s, "}", &expected_len)) {
+        RELEASE((Object*)s);
+        errno = ENOMEM;
+        return NULL;
+    }
+
     char* res = strdup(s->c_str(s));
     RELEASE((Object*)s);
+    if (!res) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    if (out_len) *out_len = expected_len;
     return res;
 }
 
-char* build_json_body(HashMap* data, size_t* out_len) {
-    if (!data) { *out_len = 0; return NULL; }
-    String* s = new_String("{");
-    if (!s) return NULL;
+char* build_form_body(HashMap* data, size_t* out_len) {
+    return build_map_body(data, out_len, false);
+}
 
-    ArrayList* keys = data->keys(data);
-    if (keys) {
-        for (int i = 0; i < keys->getSize(keys); i++) {
-            String* k = (String*)keys->get(keys, i);
-            String* v = (String*)data->get(data, k->c_str(k));
-            if (k && v) {
-                if (i > 0) s->append(s, ",");
-                char* ek = json_escape(k->c_str(k));
-                char* ev = json_escape(v->c_str(v));
-                if (ek && ev) {
-                    s->append(s, "\""); s->append(s, ek); s->append(s, "\":\""); s->append(s, ev); s->append(s, "\"");
-                }
-                if (ek) free(ek);
-                if (ev) free(ev);
-            }
-        }
-        RELEASE((Object*)keys);
-    }
-    s->append(s, "}");
-    *out_len = s->length_f(s);
-    char* res = strdup(s->c_str(s));
-    RELEASE((Object*)s);
-    return res;
+char* build_json_body(HashMap* data, size_t* out_len) {
+    return build_map_body(data, out_len, true);
 }
