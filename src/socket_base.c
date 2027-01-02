@@ -284,11 +284,19 @@ bool parse_port_strict(const char* s, int* out) {
 // ----------------------------------------------------------------------------
 // [4] PHP 스타일 HashMap URL 파서
 // ----------------------------------------------------------------------------
+static bool put_url_part(HashMap* map, const char* key, const char* value) {
+    hashmap_put_str(map, key, value);
+    return map->hasKey(map, key);
+}
+
 HashMap* parse_url(const char* url) {
     if (!url) return NULL;
 
     HashMap* result = new_HashMap(30);
-    if (!result) return NULL;
+    if (!result) {
+        errno = ENOMEM;
+        return NULL;
+    }
 
     const char* sep = strstr(url, "://");
     if (!sep) {
@@ -303,20 +311,22 @@ HashMap* parse_url(const char* url) {
     }
     strncpy(scheme, url, scheme_len);
     scheme[scheme_len] = '\0';
-    hashmap_put_str(result, "scheme", scheme);
+    if (!put_url_part(result, "scheme", scheme)) goto oom;
 
     const char* rest = sep + 3;
 
     // strncmp 16자 버퍼 경계 체크 가동 및 path 매핑
     if (strncmp(scheme, "unix", 16) == 0) {
-        hashmap_put_str(result, "path", rest);
-        hashmap_put_str(result, "port", "0");
+        if (!put_url_part(result, "path", rest) ||
+            !put_url_part(result, "port", "0")) {
+            goto oom;
+        }
         return result;
     }
 
     const char* path_start = strchr(rest, '/');
     if (path_start) {
-        hashmap_put_str(result, "path", path_start);
+        if (!put_url_part(result, "path", path_start)) goto oom;
     }
 
     size_t hostport_len = path_start ? (size_t)(path_start - rest) : strlen(rest);
@@ -340,14 +350,21 @@ HashMap* parse_url(const char* url) {
 
         memcpy(host, hostport, len);
         host[len] = '\0';
-        hashmap_put_str(result, "host", host);
-        hashmap_put_str(result, "port", port_sep + 1);
+        if (!put_url_part(result, "host", host) ||
+            !put_url_part(result, "port", port_sep + 1)) {
+            goto oom;
+        }
     } else {
-        hashmap_put_str(result, "host", hostport);
+        if (!put_url_part(result, "host", hostport)) goto oom;
         /* [URL-1] 포트 absent: "port" 키를 넣지 않는다 ("0" 표현 제거) */
     }
 
     return result;
+
+oom:
+    RELEASE(result);
+    errno = ENOMEM;
+    return NULL;
 }
 
 // ----------------------------------------------------------------------------
